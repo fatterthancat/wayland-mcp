@@ -266,6 +266,14 @@ impl NativeInput {
         self.pointer_logical = (lx, ly);
         self.flush()
     }
+    pub fn move_relative(&mut self, dx: f64, dy: f64) -> Result<(), String> {
+        let p = self.require_pointer()?.clone();
+        p.motion(self.time(), dx, dy);
+        p.frame();
+        self.pointer_logical.0 += dx;
+        self.pointer_logical.1 += dy;
+        self.flush()
+    }
     pub fn button(&mut self, code: u32, pressed: bool) -> Result<(), String> {
         let p = self.require_pointer()?.clone();
         p.button(self.time(), code, if pressed { wayland_client::protocol::wl_pointer::ButtonState::Pressed } else { wayland_client::protocol::wl_pointer::ButtonState::Released });
@@ -338,6 +346,13 @@ impl NativeInput {
         std::thread::sleep(Duration::from_millis(TYPE_SETTLE_MS));
         Ok(dispatched)
     }
+    pub fn keycode_release(&mut self, code: u32) -> Result<(), String> {
+        if !self.held_key_codes.contains(&code) { return Err(format!("keycode {code} is not held by this server")); }
+        self.key_event_pub(code, false)
+    }
+    pub fn has_held(&self) -> bool {
+        !self.held_buttons.is_empty() || !self.held_keys.is_empty() || !self.held_key_codes.is_empty() || self.held_modifiers_mask != 0
+    }
     pub fn release_all(&mut self) -> Result<serde_json::Value, String> {
         let mut released = serde_json::json!({"buttons": [], "keys": []});
         let buttons: Vec<u32> = self.held_buttons.iter().copied().collect();
@@ -388,10 +403,16 @@ impl PortalDevice {
         Err(format!("point ({gx},{gy}) is not on any shared portal stream; available streams: {:?}", self.handle.streams.iter().map(|s| (s.node_id, s.position, s.size)).collect::<Vec<_>>()))
     }
     pub fn move_absolute(&mut self, lx: f64, ly: f64, _extent_w: u32, _extent_h: u32) -> Result<(), String> {
-        let origin = self.current_origin()?;
+        // Server layout_then_resolve already passed coordinates relative to the
+        // current layout origin. Use the cached origin to avoid a full Wayland
+        // registry discovery on every pointer move (which added measurable input latency).
+        let origin = self.origin;
         let (gx, gy) = (lx + origin.0 as f64, ly + origin.1 as f64);
         let (node, x, y) = self.stream_at(gx, gy)?;
         self.handle.notify(crate::portal_session::Notify::MotionAbsolute { stream: node, x, y })
+    }
+    pub fn move_relative(&mut self, dx: f64, dy: f64) -> Result<(), String> {
+        self.handle.notify(crate::portal_session::Notify::MotionRelative { dx, dy })
     }
     pub fn button(&mut self, code: u32, pressed: bool) -> Result<(), String> {
         self.handle.notify(crate::portal_session::Notify::Button { button: code, pressed })?;
@@ -451,6 +472,13 @@ impl PortalDevice {
         }
         Ok(dispatched)
     }
+    pub fn keycode_release(&mut self, code: u32) -> Result<(), String> {
+        if !self.held_key_codes.contains(&code) { return Err(format!("keycode {code} is not held by this server")); }
+        self.key_event_pub(code, false)
+    }
+    pub fn has_held(&self) -> bool {
+        !self.held_buttons.is_empty() || !self.held_keys.is_empty() || !self.held_key_codes.is_empty()
+    }
     pub fn release_all(&mut self) -> Result<serde_json::Value, String> {
         let mut released = serde_json::json!({"buttons": [], "keys": []});
         let buttons: Vec<u32> = self.held_buttons.iter().copied().collect();
@@ -497,6 +525,9 @@ impl InputDevice {
     pub fn move_absolute(&mut self, lx: f64, ly: f64, w: u32, h: u32) -> Result<(), String> {
         match self { Self::Native(n) => n.move_absolute(lx, ly, w, h), Self::Portal(p) => p.move_absolute(lx, ly, w, h) }
     }
+    pub fn move_relative(&mut self, dx: f64, dy: f64) -> Result<(), String> {
+        match self { Self::Native(n) => n.move_relative(dx, dy), Self::Portal(p) => p.move_relative(dx, dy) }
+    }
     pub fn button(&mut self, code: u32, pressed: bool) -> Result<(), String> {
         match self { Self::Native(n) => n.button(code, pressed), Self::Portal(p) => p.button(code, pressed) }
     }
@@ -517,6 +548,12 @@ impl InputDevice {
     }
     pub fn type_chars(&mut self, text: &str) -> Result<usize, String> {
         match self { Self::Native(n) => n.type_chars(text), Self::Portal(p) => p.type_chars(text) }
+    }
+    pub fn keycode_release(&mut self, code: u32) -> Result<(), String> {
+        match self { Self::Native(n) => n.keycode_release(code), Self::Portal(p) => p.keycode_release(code) }
+    }
+    pub fn has_held(&self) -> bool {
+        match self { Self::Native(n) => n.has_held(), Self::Portal(p) => p.has_held() }
     }
     pub fn release_all(&mut self) -> Result<serde_json::Value, String> {
         match self { Self::Native(n) => n.release_all(), Self::Portal(p) => p.release_all() }

@@ -1,6 +1,6 @@
 [package]
 name = "wayland-mcp"
-version = "0.6.0"
+version = "0.6.1-fork.1"
 edition = "2021"
 license = "MIT"
 description = "Capability-based Wayland computer-use MCP server (rmcp, stdio)"
@@ -28,7 +28,8 @@ schemars = "1"
 anyhow = "1"
 thiserror = "2"
 clap = { version = "4", features = ["derive", "env"] }
-image = { version = "0.25", features = ["png", "jpeg"] }
+image = { version = "0.25", features = ["png", "jpeg", "webp"] }
+x11rb = "0.13"
 base64 = "0.22"
 regex = "1"
 

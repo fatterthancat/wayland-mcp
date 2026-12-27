@@ -10,15 +10,37 @@ use ashpd::desktop::{
     screencast::{CursorMode, OpenPipeWireRemoteOptions, Screencast, SelectSourcesOptions, SourceType},
     PersistMode, CreateSessionOptions, Session,
 };
-use std::{collections::HashMap, os::fd::IntoRawFd, sync::{atomic::{AtomicBool, Ordering}, mpsc, Arc, Mutex}, time::{Duration, Instant}};
+use std::{collections::HashMap, os::fd::IntoRawFd, sync::{atomic::{AtomicBool, AtomicU64, Ordering}, mpsc, Arc, Mutex}, time::{Duration, Instant}};
 
 #[derive(Clone, Debug)]
 pub struct StreamInfo { pub node_id: u32, pub position: (i32, i32), pub size: (i32, i32) }
 #[derive(Clone, Debug)]
-pub struct PortalFrame { pub rgba: Vec<u8>, pub width: u32, pub height: u32 }
+pub struct PortalFrame {
+    pub rgba: Vec<u8>,
+    pub width: u32,
+    pub height: u32,
+    /// Time spent waiting for a newer PipeWire frame in this capture.
+    pub wait_ms: f64,
+    /// Time spent converting the raw PipeWire buffer to RGBA (0 on cache hit).
+    pub convert_ms: f64,
+    /// True when the cached RGBA frame was reused without re-converting.
+    pub cached: bool,
+    pub frame_seq: u64,
+    /// Age of the PipeWire frame at capture time.
+    pub frame_age_ms: u64,
+}
+
+/// Diagnostic counters exposed by the `metrics` tool. They prove whether the
+/// portal session and PipeWire stream are reused across screenshots.
+pub static PORTAL_SESSIONS_CREATED: AtomicU64 = AtomicU64::new(0);
+pub static PIPEWIRE_STREAMS_CREATED: AtomicU64 = AtomicU64::new(0);
+pub static FRAMES_RECEIVED: AtomicU64 = AtomicU64::new(0);
+pub static CAPTURE_REQUESTS: AtomicU64 = AtomicU64::new(0);
+pub static CAPTURE_CACHE_HITS: AtomicU64 = AtomicU64::new(0);
 
 pub enum Notify {
     MotionAbsolute { stream: u32, x: f64, y: f64 },
+    MotionRelative { dx: f64, dy: f64 },
     Button { button: u32, pressed: bool },
     AxisDiscrete { vertical: bool, steps: i32 },
     AxisSmooth { vertical: bool, value: f64 },
@@ -30,7 +52,7 @@ pub enum Notify {
 }
 
 pub enum Cmd {
-    Capture { node_id: u32, reply: mpsc::Sender<Result<PortalFrame, String>> },
+    Capture { node_id: u32, fresh_wait_ms: Option<u64>, reply: mpsc::Sender<Result<PortalFrame, String>> },
     Notify { n: Notify, reply: mpsc::Sender<Result<(), String>> },
     ClipboardRead { reply: mpsc::Sender<Result<String, String>> },
     ClipboardWrite { text: String, reply: mpsc::Sender<Result<(), String>> },
@@ -50,25 +72,28 @@ pub struct PortalHandle {
 type VFormat = pipewire::spa::param::video::VideoFormat;
 #[derive(Clone)]
 struct RawFrame { buf: Vec<u8>, stride: usize, w: u32, h: u32, format: VFormat }
-struct Slot { seq: u64, state: Result<RawFrame, String>, cache: Option<(u64, Result<Arc<PortalFrame>, String>)> }
-struct Peek { seq: u64, err: Option<String>, cached: Option<Result<Arc<PortalFrame>, String>> }
+struct Slot { seq: u64, state: Result<RawFrame, String>, cache: Option<(u64, Result<Arc<PortalFrame>, String>)>, updated_ms: u128 }
+struct Peek { seq: u64, err: Option<String>, cached: Option<Result<Arc<PortalFrame>, String>>, age_ms: u64 }
 /// node_id -> latest raw frame (converted lazily by Capture) or error
 type Frames = Arc<Mutex<HashMap<u32, Slot>>>;
 
 fn store_raw(map: &mut HashMap<u32, Slot>, node: u32, seq: u64, data: &[u8], stride: usize, w: u32, h: u32, format: VFormat) {
-    if let Some(Slot { seq: s, state: Ok(r), cache }) = map.get_mut(&node) {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
+    if let Some(Slot { seq: s, state: Ok(r), cache, updated_ms }) = map.get_mut(&node) {
         r.buf.clear();
         r.buf.extend_from_slice(data);
         (r.stride, r.w, r.h, r.format) = (stride, w, h, format);
-        (*s, *cache) = (seq, None);
+        (*s, *cache, *updated_ms) = (seq, None, now);
         return;
     }
-    map.insert(node, Slot { seq, state: Ok(RawFrame { buf: data.to_vec(), stride, w, h, format }), cache: None });
+    map.insert(node, Slot { seq, state: Ok(RawFrame { buf: data.to_vec(), stride, w, h, format }), cache: None, updated_ms: now });
 }
 fn peek(map: &HashMap<u32, Slot>, node: u32) -> Option<Peek> {
     let s = map.get(&node)?;
     let cached = s.cache.as_ref().filter(|(cs, _)| *cs == s.seq).map(|(_, r)| r.clone());
-    Some(Peek { seq: s.seq, err: s.state.as_ref().err().cloned(), cached })
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0);
+    let age_ms = if s.state.is_ok() { now.saturating_sub(s.updated_ms as u64) } else { 0 };
+    Some(Peek { seq: s.seq, err: s.state.as_ref().err().cloned(), cached, age_ms })
 }
 fn raw_for(map: &HashMap<u32, Slot>, node: u32, seq: u64) -> Option<RawFrame> {
     map.get(&node).filter(|s| s.seq == seq).and_then(|s| s.state.as_ref().ok().cloned())
@@ -77,7 +102,7 @@ fn cache_put(map: &mut HashMap<u32, Slot>, node: u32, seq: u64, r: Result<Arc<Po
     if let Some(s) = map.get_mut(&node).filter(|s| s.seq == seq) { s.cache = Some((seq, r)); }
 }
 fn convert_raw(raw: &RawFrame) -> Result<Arc<PortalFrame>, String> {
-    convert_frame(&raw.buf, raw.stride, raw.w, raw.h, raw.format).map(|rgba| Arc::new(PortalFrame { rgba, width: raw.w, height: raw.h }))
+    convert_frame(&raw.buf, raw.stride, raw.w, raw.h, raw.format).map(|rgba| Arc::new(PortalFrame { rgba, width: raw.w, height: raw.h, wait_ms: 0.0, convert_ms: 0.0, cached: false, frame_seq: 0, frame_age_ms: 0 }))
 }
 type Dead = Arc<Mutex<Option<String>>>;
 
@@ -137,7 +162,11 @@ impl PortalHandle {
     }
     /// Some(reason) once the session/stream has ended; captures/input must fail explicitly.
     pub fn dead_reason(&self) -> Option<String> { self.dead.lock().unwrap().clone() }
-    pub fn capture(&self, node_id: u32) -> Result<PortalFrame, String> { self.call(|reply| Cmd::Capture { node_id, reply }) }
+    pub fn capture(&self, node_id: u32) -> Result<PortalFrame, String> { self.capture_with_wait(node_id, None) }
+    pub fn capture_with_wait(&self, node_id: u32, fresh_wait_ms: Option<u64>) -> Result<PortalFrame, String> {
+        CAPTURE_REQUESTS.fetch_add(1, Ordering::Relaxed);
+        self.call(|reply| Cmd::Capture { node_id, fresh_wait_ms, reply })
+    }
     pub fn notify(&self, n: Notify) -> Result<(), String> { self.call(|reply| Cmd::Notify { n, reply }) }
     /// Read the portal clipboard text ("" = empty, a normal state).
     pub fn clipboard_read_text(&self) -> Result<String, String> {
@@ -224,6 +253,7 @@ async fn establish(session_bus: Option<String>, rx: mpsc::Receiver<Cmd>, ready: 
             size: s.size().unwrap_or((0, 0)),
         }).collect();
         if streams.is_empty() { return Err("portal session started but returned no screen streams".to_string()); }
+        PORTAL_SESSIONS_CREATED.fetch_add(1, Ordering::Relaxed);
         if clip_err.is_none() && !started.is_clipboard_enabled() {
             clip_err = Some("the portal did not enable clipboard access for this session (Start response clipboard_enabled=false)".into());
         }
@@ -262,7 +292,7 @@ async fn establish(session_bus: Option<String>, rx: mpsc::Receiver<Cmd>, ready: 
         match std::thread::Builder::new().name("portal-pipewire".into()).spawn(move || {
             if let Err(e) = run_pipewire(pw_fd.into_raw_fd(), nodes, frames, stop, dead, frame_seq) { eprintln!("pipewire capture exited: {e}"); }
         }) {
-            Ok(h) => h,
+            Ok(h) => { PIPEWIRE_STREAMS_CREATED.fetch_add(streams.len() as u64, Ordering::Relaxed); h },
             Err(e) => {
                 let e = format!("spawn pipewire thread: {e}");
                 let _ = session.close().await;
@@ -298,7 +328,7 @@ async fn establish(session_bus: Option<String>, rx: mpsc::Receiver<Cmd>, ready: 
         // Poll instead of blocking recv so spawn_local clipboard listeners keep running between commands.
         let cmd = match rx.try_recv() {
             Ok(c) => c,
-            Err(mpsc::TryRecvError::Empty) => { tokio::time::sleep(Duration::from_millis(10)).await; continue; }
+            Err(mpsc::TryRecvError::Empty) => { tokio::time::sleep(Duration::from_millis(1)).await; continue; }
             Err(mpsc::TryRecvError::Disconnected) => break,
         };
         match cmd {
@@ -313,42 +343,56 @@ async fn establish(session_bus: Option<String>, rx: mpsc::Receiver<Cmd>, ready: 
                 let _ = reply.send(r);
             }
             Cmd::Shutdown => break,
-            Cmd::Capture { node_id, reply } => {
-                // Portal streams are damage-driven: on a LIVE stream, no new frame
-                // means the screen is unchanged, so the latest frame IS current.
-                // Wait briefly (<=300 ms) for a fresher frame (just-rendered damage
-                // after an action), then serve the latest frame. Refuse only when
-                // the session/stream is dead, or no frame was ever received.
+            Cmd::Capture { node_id, fresh_wait_ms, reply } => {
+                // Frames are cached by PipeWire sequence. Wait briefly (configurable,
+                // default 25 ms) for a newer frame after an action, then serve the
+                // latest cached frame immediately on a static screen.
+                let wait_limit = fresh_wait_ms.unwrap_or(crate::config::get().capture_fresh_wait_ms);
                 let started_at = Instant::now();
                 let snapshot = frames.lock().unwrap().get(&node_id).map(|s| s.seq).unwrap_or(0);
                 let ever_received = snapshot > 0;
-                let fresh_wait = Duration::from_millis(300);
-                let first_frame_wait = Duration::from_secs(3);
+                let fresh_wait = Duration::from_millis(wait_limit);
+                let first_frame_wait = Duration::from_secs(3).min(fresh_wait.max(Duration::from_secs(3)));
                 let result = loop {
                     if let Some(reason) = dead.lock().unwrap().clone() { break Err(format!("portal session ended: {reason}")); }
                     let got = peek(&frames.lock().unwrap(), node_id);
                     match got {
                         Some(Peek { err: Some(e), .. }) => break Err(e),
                         Some(p) if p.seq > snapshot || started_at.elapsed() >= fresh_wait => {
+                            let wait_ms = started_at.elapsed().as_secs_f64() * 1000.0;
+                            let was_cached = p.cached.is_some();
+                            let mut convert_ms = 0.0;
                             let r = match p.cached {
                                 Some(r) => r,
                                 None => {
                                     let raw = raw_for(&frames.lock().unwrap(), node_id, p.seq);
                                     let Some(raw) = raw else { continue };
+                                    let t_conv = Instant::now();
                                     let r = convert_raw(&raw);
+                                    convert_ms = t_conv.elapsed().as_secs_f64() * 1000.0;
                                     cache_put(&mut frames.lock().unwrap(), node_id, p.seq, r.clone());
                                     r
                                 }
                             };
-                            break r.map(|f| (*f).clone());
+                            if was_cached { CAPTURE_CACHE_HITS.fetch_add(1, Ordering::Relaxed); }
+                            let r = r.map(|f| {
+                                let mut frame = (*f).clone();
+                                frame.wait_ms = wait_ms;
+                                frame.convert_ms = convert_ms;
+                                frame.cached = was_cached;
+                                frame.frame_seq = p.seq;
+                                frame.frame_age_ms = p.age_ms;
+                                frame
+                            });
+                            break r;
                         }
-                        Some(_) => tokio::time::sleep(Duration::from_millis(30)).await,
+                        Some(_) => tokio::time::sleep(Duration::from_millis(3)).await,
                         _ => {
                             let limit = if ever_received { fresh_wait } else { first_frame_wait };
                             if started_at.elapsed() > limit {
                                 break Err(format!("no portal frame ever received for stream {node_id} (session alive but stream produced no frames)"));
                             }
-                            tokio::time::sleep(Duration::from_millis(30)).await;
+                            tokio::time::sleep(Duration::from_millis(15)).await;
                         }
                     }
                 };
@@ -459,6 +503,7 @@ async fn notify(remote: &RemoteDesktop, session: &Session<RemoteDesktop>, n: Not
     let e = |e: ashpd::Error| format!("portal notify: {e}");
     match n {
         Notify::MotionAbsolute { stream, x, y } => remote.notify_pointer_motion_absolute(session, stream, x, y, NotifyPointerMotionAbsoluteOptions::default()).await.map_err(e),
+        Notify::MotionRelative { dx, dy } => remote.notify_pointer_motion(session, dx, dy, NotifyPointerMotionOptions::default()).await.map_err(e),
         Notify::Button { button, pressed } => remote.notify_pointer_button(session, button as i32, if pressed { KeyState::Pressed } else { KeyState::Released }, NotifyPointerButtonOptions::default()).await.map_err(e),
         Notify::AxisDiscrete { vertical, steps } => remote.notify_pointer_axis_discrete(session, if vertical { Axis::Vertical } else { Axis::Horizontal }, steps, NotifyPointerAxisDiscreteOptions::default()).await.map_err(e),
         Notify::AxisSmooth { vertical, value } => { let (dx, dy) = if vertical { (0.0, value) } else { (value, 0.0) }; remote.notify_pointer_axis(session, dx, dy, NotifyPointerAxisOptions::default()).await.map_err(e) }
@@ -500,7 +545,8 @@ fn run_pipewire(fd: i32, nodes: Vec<u32>, frames: Frames, stop: Arc<AtomicBool>,
                     if let Some(reason) = reason {
                         *dead.lock().unwrap() = Some(reason.clone());
                         let seq = frame_seq.fetch_add(1, Ordering::SeqCst) + 1;
-                        frames.lock().unwrap().insert(node, Slot { seq, state: Err(reason), cache: None });
+                        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
+                        frames.lock().unwrap().insert(node, Slot { seq, state: Err(reason), cache: None, updated_ms: now });
                     }
                 }
             })
@@ -529,6 +575,7 @@ fn run_pipewire(fd: i32, nodes: Vec<u32>, frames: Frames, stop: Arc<AtomicBool>,
                     if w == 0 || h == 0 { return; }
                     if frame_needed_len(stride, w, h, format.format()).map_or(false, |need| raw.len() < need) { return; }
                     let seq = frame_seq.fetch_add(1, Ordering::SeqCst) + 1;
+                    FRAMES_RECEIVED.fetch_add(1, Ordering::Relaxed);
                     store_raw(&mut frames.lock().unwrap(), node, seq, raw, stride, w, h, format.format());
                 }
             })

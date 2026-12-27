@@ -32,6 +32,8 @@ mod touch;
 mod config;
 #[cfg(target_os = "linux")]
 mod compositor;
+#[cfg(target_os = "linux")]
+mod focus;
 
 #[cfg(target_os = "linux")]
 use clap::Parser;
@@ -82,14 +84,26 @@ struct Cli {
     /// Do not draw the on-screen overlay that shows what the agent is doing.
     #[arg(long, global = true, env = "WAYLAND_MCP_NO_INDICATOR", value_parser = clap::builder::BoolishValueParser::new())]
     no_indicator: bool,
-    /// How many recent actions the on-screen overlay lists (newest on top).
-    #[arg(long, global = true, env = "WAYLAND_MCP_INDICATOR_HISTORY", default_value_t = 5, value_name = "N",
-          value_parser = clap::value_parser!(u8).range(1..=20))]
-    indicator_history: u8,
     /// How long each action stays on the on-screen overlay.
     #[arg(long, global = true, env = "WAYLAND_MCP_INDICATOR_TTL_MS", default_value_t = 5000, value_name = "MS",
           value_parser = clap::value_parser!(u64).range(500..=60_000))]
     indicator_ttl_ms: u64,
+    /// Maximum wait for a newer portal PipeWire frame; 0 returns the latest frame immediately.
+    #[arg(long, global = true, env = "WAYLAND_MCP_CAPTURE_FRESH_WAIT_MS", default_value_t = 25, value_name = "MS",
+          value_parser = clap::value_parser!(u64).range(0..=5000))]
+    capture_fresh_wait_ms: u64,
+    /// Watchdog: release all held keys/buttons after this many ms without a new input call (0 disables).
+    #[arg(long, global = true, env = "WAYLAND_MCP_HOLD_WATCHDOG_MS", default_value_t = 30_000, value_name = "MS",
+          value_parser = clap::value_parser!(u64).range(0..=3_600_000))]
+    hold_watchdog_ms: u64,
+    /// Curated tool profile (desktop or game) applied when --tools is not given.
+    #[arg(long, global = true, env = "WAYLAND_MCP_PROFILE", value_parser = ["desktop", "game"], value_name = "PROFILE")]
+    profile: Option<String>,
+    /// How many recent actions the on-screen overlay lists (newest on top).
+    #[arg(long, global = true, env = "WAYLAND_MCP_INDICATOR_HISTORY", default_value_t = 5, value_name = "N",
+          value_parser = clap::value_parser!(u8).range(1..=20))]
+    indicator_history: u8,
+
     /// Compositor for sandbox targets: sway, labwc, niri, hyprland or river.
     /// Default: the host's own when it is one of these, else the first installed
     /// in that order.
@@ -350,6 +364,24 @@ fn parse_touch_mapping(s: &str) -> Result<String, String> {
 }
 
 #[cfg(target_os = "linux")]
+fn profile_tools(profile: &str) -> Vec<String> {
+    let names: &[&str] = match profile {
+        "game" => &[
+            "desktop_info", "active_window", "screenshot", "move", "move_relative", "click", "mouse_button",
+            "key", "keycode", "key_hold", "release_all", "type_text", "scroll", "drag",
+            "clipboard_read", "clipboard_write", "batch", "wait", "wait_screen", "metrics",
+        ],
+        _ => &[
+            "desktop_info", "active_window", "screenshot", "move", "move_relative", "click", "mouse_button",
+            "key", "keycode", "key_hold", "release_all", "type_text", "scroll", "drag",
+            "clipboard_read", "clipboard_write", "a11y_tree", "a11y_find", "a11y_act", "a11y_set_value",
+            "batch", "wait", "wait_screen", "metrics",
+        ],
+    };
+    names.iter().map(|s| s.to_string()).collect()
+}
+
+#[cfg(target_os = "linux")]
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     // A fixed threshold stops glibc raising it to 32 MiB after the first frame is freed, which parks multi-MB encode buffers in arenas forever.
@@ -373,12 +405,16 @@ async fn main() -> anyhow::Result<()> {
         indicator: !cli.no_indicator,
         indicator_history: cli.indicator_history.into(),
         indicator_ttl_ms: cli.indicator_ttl_ms,
+        capture_fresh_wait_ms: cli.capture_fresh_wait_ms,
+        hold_watchdog_ms: cli.hold_watchdog_ms,
         sandbox_compositor: cli.sandbox_compositor,
         sandbox_output: cli.sandbox_output,
         sandbox_window: cli.sandbox_window,
     });
     let exclude: Vec<String> = cli.exclude_tools.into_iter().filter(|s| !s.is_empty()).collect();
-    let include: Option<Vec<String>> = cli.tools.map(|v| v.into_iter().filter(|s| !s.is_empty()).collect());
+    let include: Option<Vec<String>> = cli.tools.map(|v| v.into_iter().filter(|s| !s.is_empty()).collect()).or_else(|| {
+        cli.profile.as_deref().map(profile_tools)
+    });
     let session = Arc::new(Mutex::new(Session::new()));
     let server = server::Server::new(session, include, exclude).map_err(|e| anyhow::anyhow!(e))?;
     match cli.command {

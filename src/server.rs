@@ -8,7 +8,7 @@ use rmcp::{
 };
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
-use std::{collections::HashMap, io::Cursor, sync::{Arc, Mutex}};
+use std::{collections::HashMap, io::Cursor, sync::{Arc, Mutex}, time::Instant};
 
 pub fn now_ms() -> u128 { std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0) }
 pub fn err(msg: impl Into<String>) -> ErrorData { ErrorData::invalid_params(msg.into(), None) }
@@ -45,36 +45,102 @@ pub fn replay_gap_ms(prev_at: Option<u64>, at: Option<u64>, spent_prev_ms: u64, 
     if !timing_recorded { return 0; }
     match (prev_at, at) { (Some(a), Some(b)) => b.saturating_sub(a).saturating_sub(spent_prev_ms).min(max_gap_ms), _ => 0 }
 }
-pub fn encode_image(img: &RgbaImage, format: &str, max_dimension: Option<u32>) -> Result<(Vec<u8>, String, RgbaImage), String> {
-    let img = match max_dimension {
-        Some(maxd) if maxd > 0 && (img.width() > maxd || img.height() > maxd) => {
-            // Aspect-preserving: scale so the larger dimension becomes maxd.
-            let scale = maxd as f64 / img.width().max(img.height()) as f64;
-            let nw = ((img.width() as f64 * scale).round() as u32).max(1);
-            let nh = ((img.height() as f64 * scale).round() as u32).max(1);
-            image::imageops::resize(img, nw, nh, image::imageops::FilterType::Triangle)
-        }
-        _ => img.clone(),
-    };
-    let (fmt, mime) = if format.eq_ignore_ascii_case("jpeg") || format.eq_ignore_ascii_case("jpg") { (ImageFormat::Jpeg, "image/jpeg") } else { (ImageFormat::Png, "image/png") };
-    let mut buf = Vec::new();
-    if fmt == ImageFormat::Jpeg {
-        // JPEG has no alpha channel; encode from an RGB conversion (stored shot stays RGBA).
-        image::buffer::ConvertBuffer::<image::RgbImage>::convert(&img).write_to(&mut Cursor::new(&mut buf), fmt).map_err(|e| format!("encode image: {e}"))?;
-    } else {
-        img.write_to(&mut Cursor::new(&mut buf), fmt).map_err(|e| format!("encode image: {e}"))?;
+#[derive(Default, Serialize, Clone, Copy)]
+pub struct EncodeTimings { pub scale_ms: f64, pub encode_ms: f64 }
+
+fn webp_encode_rgba(rgba: &[u8], width: u32, height: u32, quality: u8) -> Result<Vec<u8>, String> {
+    use std::ffi::{c_char, c_int, c_void, CString};
+    unsafe fn sym(lib: *mut c_void, name: &[u8]) -> Result<*mut c_void, String> {
+        let ptr = unsafe { libc::dlsym(lib, name.as_ptr() as *const c_char) };
+        if ptr.is_null() { Err(format!("libwebp symbol {} unavailable", String::from_utf8_lossy(name))) } else { Ok(ptr) }
     }
-    Ok((buf, mime.to_string(), img))
+    let libname = CString::new("libwebp.so.7").unwrap();
+    // SAFETY: standard dynamic loading; symbols are used only while lib is open.
+    let lib = unsafe { libc::dlopen(libname.as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL) };
+    if lib.is_null() { return Err("WebP encoding unavailable: libwebp.so.7 not found".into()); }
+    let result = (|| -> Result<Vec<u8>, String> {
+        let encode_sym = unsafe { sym(lib, b"WebPEncodeRGBA\0")? };
+        let free_sym = unsafe { sym(lib, b"WebPFree\0")? };
+        type EncodeFn = unsafe extern "C" fn(*const u8, c_int, c_int, c_int, f32, *mut *mut u8) -> usize;
+        type FreeFn = unsafe extern "C" fn(*mut c_void);
+        let encode: EncodeFn = unsafe { std::mem::transmute(encode_sym) };
+        let free: FreeFn = unsafe { std::mem::transmute(free_sym) };
+        let mut out: *mut u8 = std::ptr::null_mut();
+        let q = (quality.clamp(1, 100) as f32) / 100.0;
+        // SAFETY: rgba matches width*height*4 bytes (caller checks RgbaImage); out is allocated by libwebp and freed below.
+        let len = unsafe { encode(rgba.as_ptr(), width as c_int, height as c_int, (width * 4) as c_int, q, &mut out) };
+        if len == 0 || out.is_null() { return Err("WebPEncodeRGBA returned an empty result".into()); }
+        let bytes = unsafe { std::slice::from_raw_parts(out, len) }.to_vec();
+        unsafe { free(out as *mut c_void) };
+        Ok(bytes)
+    })();
+    unsafe { libc::dlclose(lib) };
+    result
+}
+
+/// Encode an image with optional resize box/quality; returns per-stage timings.
+pub fn encode_image_ext(img: &RgbaImage, format: &str, max_dimension: Option<u32>, width: Option<u32>, height: Option<u32>, quality: Option<u8>) -> Result<(Vec<u8>, String, RgbaImage, EncodeTimings), String> {
+    let t_scale = Instant::now();
+    let (nw, nh) = if width.is_some() || height.is_some() {
+        let maxw = width.unwrap_or(u32::MAX) as f64;
+        let maxh = height.unwrap_or(u32::MAX) as f64;
+        if maxw <= 0.0 || maxh <= 0.0 { return Err("resize width/height must be positive".into()); }
+        let scale = (maxw / img.width() as f64).min(maxh / img.height() as f64);
+        (((img.width() as f64 * scale).round() as u32).max(1), ((img.height() as f64 * scale).round() as u32).max(1))
+    } else if let Some(maxd) = max_dimension {
+        if maxd > 0 && (img.width() > maxd || img.height() > maxd) {
+            let scale = maxd as f64 / img.width().max(img.height()) as f64;
+            (((img.width() as f64 * scale).round() as u32).max(1), ((img.height() as f64 * scale).round() as u32).max(1))
+        } else { (img.width(), img.height()) }
+    } else { (img.width(), img.height()) };
+    let img = if nw != img.width() || nh != img.height() {
+        image::imageops::resize(img, nw, nh, image::imageops::FilterType::Triangle)
+    } else { img.clone() };
+    let scale_ms = t_scale.elapsed().as_secs_f64() * 1000.0;
+    let t_enc = Instant::now();
+    let (bytes, mime) = if format.eq_ignore_ascii_case("jpeg") || format.eq_ignore_ascii_case("jpg") {
+        use image::ImageEncoder;
+        let mut buf = Vec::new();
+        let rgb = image::buffer::ConvertBuffer::<image::RgbImage>::convert(&img);
+        let q = quality.unwrap_or(75).clamp(1, 100);
+        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut Cursor::new(&mut buf), q)
+            .write_image(rgb.as_raw(), rgb.width(), rgb.height(), image::ExtendedColorType::Rgb8)
+            .map_err(|e| format!("encode image: {e}"))?;
+        (buf, "image/jpeg".to_string())
+    } else if format.eq_ignore_ascii_case("webp") {
+        let q = quality.unwrap_or(80).clamp(1, 100);
+        (webp_encode_rgba(img.as_raw(), img.width(), img.height(), q)?, "image/webp".to_string())
+    } else if format.eq_ignore_ascii_case("png") {
+        let mut buf = Vec::new();
+        img.write_to(&mut Cursor::new(&mut buf), ImageFormat::Png).map_err(|e| format!("encode image: {e}"))?;
+        (buf, "image/png".to_string())
+    } else {
+        return Err(format!("unsupported screenshot format '{format}' (use png, jpeg or webp)"));
+    };
+    let encode_ms = t_enc.elapsed().as_secs_f64() * 1000.0;
+    Ok((bytes, mime, img, EncodeTimings { scale_ms, encode_ms }))
+}
+
+pub fn encode_image(img: &RgbaImage, format: &str, max_dimension: Option<u32>) -> Result<(Vec<u8>, String, RgbaImage), String> {
+    encode_image_ext(img, format, max_dimension, None, None, None).map(|(b, m, i, _)| (b, m, i))
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct ScreenshotParams {
     /// Output name (e.g. eDP-1); omit for the first output.
     pub output: Option<String>,
-    /// png (default) or jpeg
+    /// png (default), jpeg or webp
     pub format: Option<String>,
     /// Downscale so neither dimension exceeds this; transform stays exact for the returned image.
     pub max_dimension: Option<u32>,
+    /// Optional target width (aspect preserved; use with height as a bounding box).
+    pub width: Option<u32>,
+    /// Optional target height (aspect preserved; use with width as a bounding box).
+    pub height: Option<u32>,
+    /// Encoder quality 1-100 for jpeg/webp (default 75/80); ignored for png.
+    pub quality: Option<u8>,
+    /// Override the portal fresh-frame wait (ms) for this capture; 0 returns latest immediately.
+    pub fresh_wait_ms: Option<u64>,
     /// Logical-rect crop {x,y,width,height} within the captured output.
     pub crop: Option<LogicalRectParam>,
     /// Draw a labelled coordinate grid (logical coordinates) over a copy of the image.
@@ -137,7 +203,7 @@ pub fn require_point_in_outputs(outputs: &[crate::coords::OutputInfo], x: f64, y
     if point_in_outputs(outputs, x, y) { Ok(()) } else { Err(err(format!("logical point ({x},{y}) is not inside any output rect {:?}; refusing to let the compositor silently clamp it to an edge", outputs.iter().map(|o| o.logical).collect::<Vec<_>>()))) }
 }
 #[derive(Clone)]
-pub struct Server { pub session: Arc<Mutex<Session>>, pub inputs: Arc<Mutex<HashMap<String, Arc<Mutex<InputDevice>>>>>, pub clipboards: Arc<Mutex<HashMap<String, crate::clipboard::ClipboardHandle>>>, pub sandboxes: Arc<Mutex<HashMap<String, crate::apps::Sandbox>>>, pub apps: Arc<Mutex<HashMap<String, Arc<crate::apps::AppEntry>>>>, pub counters: Arc<Mutex<(u64, u64)>>, pub trace: Arc<Mutex<Option<TraceState>>>, pub recordings: Arc<Mutex<HashMap<String, crate::record::Recording>>>, pub indicator: Arc<Mutex<Option<crate::indicator::IndicatorHandle>>>, pub portals: Arc<Mutex<HashMap<String, crate::portal_session::PortalHandle>>>, pub tool_router: ToolRouter<Self>, pub input_creation: Arc<Mutex<HashMap<String, Arc<Mutex<()>>>>>, pub portal_creation: Arc<Mutex<HashMap<String, Arc<Mutex<()>>>>>, pub record_no_indicator: Arc<Mutex<std::collections::HashSet<String>>> }
+pub struct Server { pub session: Arc<Mutex<Session>>, pub inputs: Arc<Mutex<HashMap<String, Arc<Mutex<InputDevice>>>>>, pub last_input_activity: Arc<Mutex<Instant>>, pub clipboards: Arc<Mutex<HashMap<String, crate::clipboard::ClipboardHandle>>>, pub sandboxes: Arc<Mutex<HashMap<String, crate::apps::Sandbox>>>, pub apps: Arc<Mutex<HashMap<String, Arc<crate::apps::AppEntry>>>>, pub counters: Arc<Mutex<(u64, u64)>>, pub trace: Arc<Mutex<Option<TraceState>>>, pub recordings: Arc<Mutex<HashMap<String, crate::record::Recording>>>, pub indicator: Arc<Mutex<Option<crate::indicator::IndicatorHandle>>>, pub portals: Arc<Mutex<HashMap<String, crate::portal_session::PortalHandle>>>, pub tool_router: ToolRouter<Self>, pub input_creation: Arc<Mutex<HashMap<String, Arc<Mutex<()>>>>>, pub portal_creation: Arc<Mutex<HashMap<String, Arc<Mutex<()>>>>>, pub record_no_indicator: Arc<Mutex<std::collections::HashSet<String>>> }
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct PixelParams { pub shot_id: Option<String>, pub x: u32, pub y: u32 }
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -223,7 +289,8 @@ pub struct AppStopParams { pub app_id: String, pub timeout_ms: Option<u64> }
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct AppIdParams { pub app_id: String }
 #[derive(Debug, Deserialize, JsonSchema)]
-pub struct BatchStep { pub tool: String, pub arguments: Option<serde_json::Value> }
+pub struct BatchStep { pub tool: String, pub arguments: Option<serde_json::Value>, /// Optional exact delay (ms) to wait before this step (0-60000).
+    pub delay_ms: Option<u64> }
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct BatchParams { pub steps: Vec<BatchStep>, pub stop_on_error: Option<bool> }
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -242,7 +309,8 @@ pub struct RecordStartParams { pub name: Option<String>, pub fps: Option<u32>, p
 pub struct RecordStopParams { pub recording_id: String }
 
 #[derive(Debug, Deserialize, JsonSchema, Clone)]
-pub struct ObserveParams { pub delays_ms: Option<Vec<u64>>, pub max_dimension: Option<u32>, pub include_tree: Option<bool> }
+pub struct ObserveParams { pub delays_ms: Option<Vec<u64>>, pub max_dimension: Option<u32>, pub include_tree: Option<bool>, /// png (default), jpeg or webp for automatic post-action observation.
+    pub format: Option<String>, pub quality: Option<u8>, pub fresh_wait_ms: Option<u64> }
 #[derive(Debug, Deserialize, JsonSchema, Clone)]
 pub struct PointParams {
     pub x: f64, pub y: f64,
@@ -251,22 +319,33 @@ pub struct PointParams {
     pub observe: Option<ObserveParams>,
 }
 #[derive(Debug, Deserialize, JsonSchema)]
-pub struct ClickParams { #[serde(flatten)] pub point: PointParams, pub button: Option<String>, pub count: Option<u32>, pub modifiers: Option<Vec<String>>, pub long_press_ms: Option<u64> }
+pub struct ClickParams { #[serde(flatten)] pub point: PointParams, pub button: Option<String>, pub count: Option<u32>, pub modifiers: Option<Vec<String>>, pub long_press_ms: Option<u64>, /// Optional X11/KWin focus assertion before dispatch.
+    pub focus_guard: Option<crate::focus::FocusGuard> }
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct MoveRelativeParams { pub dx: f64, pub dy: f64, /// Split motion into this many sub-steps (1-1000).
+    pub steps: Option<u32>, /// Delay between sub-steps in ms (0-1000).
+    pub interval_ms: Option<u64>, pub target: Option<String>, pub focus_guard: Option<crate::focus::FocusGuard>, pub observe: Option<ObserveParams> }
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct KeycodeParams { /// Linux evdev key codes (physical key positions; independent of the active layout).
+    pub codes: Vec<u32>, /// Some(true) holds, Some(false) releases; omit to tap each code.
+    pub pressed: Option<bool>, /// Hold duration for tap mode (default 60 ms).
+    pub tap_ms: Option<u64>, pub target: Option<String>, pub focus_guard: Option<crate::focus::FocusGuard>, pub observe: Option<ObserveParams> }
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct DragParams { pub from: PointParams, pub to: PointParams, pub waypoints: Option<Vec<PointParams>>, pub duration_ms: Option<u64>, pub dwell_ms: Option<u64>, pub button: Option<String>, pub observe: Option<ObserveParams> }
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct ScrollParams { pub target: Option<String>, pub x: Option<f64>, pub y: Option<f64>, /// 'screenshot' (requires shot_id) or 'logical'
     pub space: Option<String>, pub shot_id: Option<String>, pub dx: Option<f64>, pub dy: Option<f64>, pub smooth: Option<bool>, pub observe: Option<ObserveParams> }
 #[derive(Debug, Deserialize, JsonSchema)]
-pub struct MouseButtonParams { pub button: String, pub pressed: bool, pub target: Option<String>, pub observe: Option<ObserveParams> }
+pub struct MouseButtonParams { pub button: String, pub pressed: bool, pub target: Option<String>, pub focus_guard: Option<crate::focus::FocusGuard>, pub observe: Option<ObserveParams> }
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct KeyParams { /// e.g. ["ctrl","l"] or ["Return"]; the whole chord is validated before any event is sent.
-    pub keys: Vec<String>, pub repeat: Option<u32>, pub target: Option<String>, pub observe: Option<ObserveParams> }
+    pub keys: Vec<String>, pub repeat: Option<u32>, /// Optional press-to-release hold for the final key in each tap (ms, default 0).
+    pub tap_ms: Option<u64>, pub target: Option<String>, pub focus_guard: Option<crate::focus::FocusGuard>, pub observe: Option<ObserveParams> }
 #[derive(Debug, Deserialize, JsonSchema)]
-pub struct KeyHoldParams { pub keys: Vec<String>, pub pressed: bool, pub target: Option<String>, pub observe: Option<ObserveParams> }
+pub struct KeyHoldParams { pub keys: Vec<String>, pub pressed: bool, pub target: Option<String>, pub focus_guard: Option<crate::focus::FocusGuard>, pub observe: Option<ObserveParams> }
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct TypeTextParams { pub text: String, /// 'keys' (virtual keyboard, default) or 'paste' (clipboard-assisted)
-    pub mode: Option<String>, pub target: Option<String>, pub observe: Option<ObserveParams> }
+    pub mode: Option<String>, pub target: Option<String>, pub focus_guard: Option<crate::focus::FocusGuard>, pub observe: Option<ObserveParams> }
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct WaitParams { pub ms: u64 }
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -347,8 +426,8 @@ impl Server {
         if let Some(last) = delays.iter().max() { tokio::time::sleep(std::time::Duration::from_millis((*last).min(5000))).await; }
         let observed = async {
             let target = self.active_target(target_id.as_deref())?;
-            let (mut transform, img) = self.capture_image(&target, None).await?;
-            let (bytes, mime, display_img) = encode_image(&img, "png", obs.max_dimension.or(Some(1024))).map_err(err)?;
+            let (mut transform, img) = self.capture_image_with(&target, None, obs.fresh_wait_ms).await?;
+            let (bytes, mime, display_img, _timings) = encode_image_ext(&img, obs.format.as_deref().unwrap_or("png"), obs.max_dimension.or(Some(1024)), None, None, obs.quality).map_err(err)?;
             transform.image_width = display_img.width(); transform.image_height = display_img.height();
             let transform = { let mut s = self.session.lock().unwrap(); s.store_shot(transform, Arc::new(display_img)) };
             Ok::<(String, CallToolResult), ErrorData>((transform.shot_id.clone(), CallToolResult::success(vec![ContentBlock::image(STANDARD.encode(&bytes), mime), ContentBlock::text(serde_json::to_string_pretty(&serde_json::json!({"shot_id": transform.shot_id, "target": transform.target_id})).unwrap())])))
@@ -383,11 +462,14 @@ impl Server {
         self.session.lock().unwrap().store_shot(transform, img)
     }
     async fn capture_image(&self, target: &crate::wayland::TargetSpec, output: Option<String>) -> Result<(crate::coords::ShotTransform, RgbaImage), ErrorData> {
+        self.capture_image_with(target, output, None).await
+    }
+    async fn capture_image_with(&self, target: &crate::wayland::TargetSpec, output: Option<String>, fresh_wait_ms: Option<u64>) -> Result<(crate::coords::ShotTransform, RgbaImage), ErrorData> {
         self.indicator_hide();
         // Sync the layout generation with this capture so later layout checks
         // compare against the layout the shot was actually taken in.
         if let Ok(disc) = wayland::discover(target) { let mut s = self.session.lock().unwrap(); s.note_outputs(&target.id, &disc.outputs); }
-        let cap = self.capture_any(target, output, false).await?;
+        let cap = self.capture_any(target, output, false, fresh_wait_ms).await?;
         let img = RgbaImage::from_raw(cap.width, cap.height, cap.rgba).ok_or_else(|| err("capture buffer size mismatch"))?;
         let transform = crate::coords::ShotTransform { shot_id: String::new(), target_id: target.id.clone(), output: cap.output.name.clone(),
             image_width: img.width(), image_height: img.height(), crop_logical: cap.output.logical, crop_exact: None, layout_generation: 0, captured_at_ms: now_ms() };
@@ -446,7 +528,7 @@ impl Server {
     /// Capture via the native backend; when the compositor doesn't offer it and
     /// the operator enabled the portal path, capture via the consented portal
     /// session instead. Portal refusal is terminal (propagated, never bypassed).
-    pub async fn capture_any(&self, target: &crate::wayland::TargetSpec, output_name: Option<String>, cursor: bool) -> Result<crate::wayland::Captured, ErrorData> {
+    pub async fn capture_any(&self, target: &crate::wayland::TargetSpec, output_name: Option<String>, cursor: bool, fresh_wait_ms: Option<u64>) -> Result<crate::wayland::Captured, ErrorData> {
         let native = {
             let t = target.clone(); let o = output_name.clone();
             tokio::task::spawn_blocking(move || wayland::capture_output_cursor(&t, o.as_deref(), cursor)).await.map_err(|e| err(e.to_string()))?
@@ -454,7 +536,7 @@ impl Server {
         match native {
             Ok(c) => Ok(c),
             Err(e) => {
-                if !e.contains("not advertised") || target.kind == "sandbox" { return Err(err(e)); }
+                if !(e.contains("not advertised") || e.contains("neither ext-image-copy-capture")) || target.kind == "sandbox" { return Err(err(e)); }
                 if !crate::portal_session::portal_enabled() {
                     return Err(err(format!("{e}. Portal capture is available but not enabled: start the server with --portal (or WAYLAND_MCP_PORTAL=1) to opt into an explicitly consented ScreenCast session (a dialog will ask the user). No other capture mechanism will be substituted.")));
                 }
@@ -469,9 +551,13 @@ impl Server {
                 };
                 let stream = handle.stream_for_output(output.logical.x, output.logical.y, output.logical.width, output.logical.height).cloned()
                     .ok_or_else(|| err(format!("portal session returned no matching screen stream for output '{}' (logical {:?}); streams available: {:?}", output.name, output.logical, handle.streams.iter().map(|s| (s.node_id, s.position, s.size)).collect::<Vec<_>>())))?;
-                let frame = tokio::task::spawn_blocking(move || handle.capture(stream.node_id)).await.map_err(|e| err(e.to_string()))?.map_err(err)?;
+                let frame = tokio::task::spawn_blocking(move || handle.capture_with_wait(stream.node_id, fresh_wait_ms)).await.map_err(|e| err(e.to_string()))?.map_err(err)?;
                 // Portal ScreenCast always embeds the cursor.
-                Ok(crate::wayland::Captured { rgba: frame.rgba, width: frame.width, height: frame.height, output, cursor_composited: true })
+                Ok(crate::wayland::Captured {
+                    rgba: frame.rgba, width: frame.width, height: frame.height, output, cursor_composited: true,
+                    portal_wait_ms: frame.wait_ms, portal_convert_ms: frame.convert_ms, portal_cached: frame.cached,
+                    frame_seq: frame.frame_seq, frame_age_ms: frame.frame_age_ms,
+                })
             }
         }
     }
@@ -610,10 +696,11 @@ impl Server {
         if let Some(h) = self.indicator.lock().unwrap().as_ref() { h.hide_ack(); }
     }
     pub fn batch_allowed(tool: &str) -> bool {
-        matches!(tool, "move" | "click" | "drag" | "scroll" | "mouse_button" | "key" | "key_hold" | "type_text" | "release_all" | "wait" | "wait_screen" | "screenshot" | "touch_tap" | "touch_swipe" | "touch_pinch" | "a11y_act" | "a11y_set_value" | "clipboard_write")
+        matches!(tool, "move" | "move_relative" | "click" | "drag" | "scroll" | "mouse_button" | "key" | "keycode" | "key_hold" | "type_text" | "release_all" | "wait" | "wait_screen" | "screenshot" | "touch_tap" | "touch_swipe" | "touch_pinch" | "a11y_act" | "a11y_set_value" | "clipboard_write")
     }
     pub fn validate_batch_step(&self, step: &BatchStep) -> Result<(), ErrorData> {
         if step.tool == "batch" { return Err(err("nested batches are not allowed")); }
+        if step.delay_ms.unwrap_or(0) > 60_000 { return Err(err("batch step delay_ms is bounded to 60000")); }
         if !Self::batch_allowed(&step.tool) { return Err(err(format!("tool '{}' is not allowed inside a batch (no process/D-Bus/sandbox/target operations)", step.tool))); }
         // The --tools/--exclude-tools filter removes dispatch routes; batch
         // dispatch must not bypass it.
@@ -649,6 +736,14 @@ impl Server {
         };
         match step.tool.as_str() {
             "move" => { let p = parse::<PointParams>(&step.tool, args)?; check_point(&p)?; }
+            "move_relative" => { let p = parse::<MoveRelativeParams>(&step.tool, args)?;
+                if !(p.dx.is_finite() && p.dy.is_finite()) { return Err(err("move_relative dx/dy must be finite")); }
+                if p.steps.is_some_and(|n| n == 0 || n > 1000) { return Err(err("move_relative steps must be 1-1000")); }
+                check_target(p.target.as_deref())?; if let Some(g) = &p.focus_guard { self.ensure_focus(&Some(g.clone()))?; } }
+            "keycode" => { let p = parse::<KeycodeParams>(&step.tool, args)?;
+                if p.codes.is_empty() || p.codes.len() > 32 { return Err(err("keycode needs 1-32 codes")); }
+                for c in &p.codes { if *c == 0 || *c > 767 { return Err(err(format!("invalid evdev keycode {c} (1-767)"))); } }
+                check_target(p.target.as_deref())?; if let Some(g) = &p.focus_guard { self.ensure_focus(&Some(g.clone()))?; } }
             "click" => { let p = parse::<ClickParams>(&step.tool, args)?;
                 crate::input::button_code(p.button.as_deref().unwrap_or("left")).map_err(err)?;
                 if !(1..=3).contains(&p.count.unwrap_or(1)) { return Err(err("click count must be 1-3")); }
@@ -690,6 +785,8 @@ impl Server {
         fn from<T: serde::de::DeserializeOwned>(tool: &str, v: serde_json::Value) -> Result<T, ErrorData> { serde_json::from_value(v).map_err(|e| err(format!("invalid arguments for {tool}: {e}"))) }
         match tool {
             "move" => self.r#move(Parameters(from::<PointParams>(tool, args)?)).await,
+            "move_relative" => self.move_relative(Parameters(from::<MoveRelativeParams>(tool, args)?)).await,
+            "keycode" => self.keycode(Parameters(from::<KeycodeParams>(tool, args)?)).await,
             "click" => self.click(Parameters(from::<ClickParams>(tool, args)?)).await,
             "drag" => self.drag(Parameters(from::<DragParams>(tool, args)?)).await,
             "scroll" => self.scroll(Parameters(from::<ScrollParams>(tool, args)?)).await,
@@ -725,7 +822,39 @@ impl Server {
             if !router.has_route(name) { return Err(format!("unknown tool in --exclude-tools: {name}")); }
             router.remove_route(name);
         }
-        Ok(Self { session, inputs: Arc::new(Mutex::new(HashMap::new())), clipboards: Arc::new(Mutex::new(HashMap::new())), sandboxes: Arc::new(Mutex::new(HashMap::new())), apps: Arc::new(Mutex::new(HashMap::new())), counters: Arc::new(Mutex::new((0, 0))), trace: Arc::new(Mutex::new(None)), recordings: Arc::new(Mutex::new(HashMap::new())), indicator: Arc::new(Mutex::new(None)), portals: Arc::new(Mutex::new(HashMap::new())), tool_router: router, input_creation: Arc::new(Mutex::new(HashMap::new())), portal_creation: Arc::new(Mutex::new(HashMap::new())), record_no_indicator: Arc::new(Mutex::new(std::collections::HashSet::new())) })
+        let inputs: Arc<Mutex<HashMap<String, Arc<Mutex<InputDevice>>>>> = Arc::new(Mutex::new(HashMap::new()));
+        let last_input_activity = Arc::new(Mutex::new(Instant::now()));
+        // Hold watchdog: if any input remains held and no new input tool call has
+        // arrived for hold_watchdog_ms, release it so a lost client cannot leave
+        // keys/buttons stuck. Graceful shutdown also releases through shutdown_cleanup.
+        let watchdog_ms = crate::config::get().hold_watchdog_ms;
+        if watchdog_ms > 0 {
+            let w_inputs = inputs.clone();
+            let w_activity = last_input_activity.clone();
+            std::thread::Builder::new().name("input-watchdog".into()).spawn(move || loop {
+                std::thread::sleep(std::time::Duration::from_millis(200));
+                let idle_ms = w_activity.lock().unwrap_or_else(|e| e.into_inner()).elapsed().as_millis() as u64;
+                if idle_ms < watchdog_ms { continue; }
+                let devs: Vec<Arc<Mutex<InputDevice>>> = w_inputs.lock().unwrap_or_else(|e| e.into_inner()).values().cloned().collect();
+                for dev in devs {
+                    let mut d = dev.lock().unwrap_or_else(|e| e.into_inner());
+                    if d.has_held() {
+                        eprintln!("wayland-mcp: hold watchdog: releasing held input after {idle_ms} ms without input activity");
+                        let _ = d.release_all();
+                    }
+                }
+            }).ok();
+        }
+        Ok(Self { session, inputs, last_input_activity, clipboards: Arc::new(Mutex::new(HashMap::new())), sandboxes: Arc::new(Mutex::new(HashMap::new())), apps: Arc::new(Mutex::new(HashMap::new())), counters: Arc::new(Mutex::new((0, 0))), trace: Arc::new(Mutex::new(None)), recordings: Arc::new(Mutex::new(HashMap::new())), indicator: Arc::new(Mutex::new(None)), portals: Arc::new(Mutex::new(HashMap::new())), tool_router: router, input_creation: Arc::new(Mutex::new(HashMap::new())), portal_creation: Arc::new(Mutex::new(HashMap::new())), record_no_indicator: Arc::new(Mutex::new(std::collections::HashSet::new())) })
+    }
+
+    pub fn touch_input_activity(&self) {
+        *self.last_input_activity.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now();
+    }
+
+    pub fn ensure_focus(&self, guard: &Option<crate::focus::FocusGuard>) -> Result<(), ErrorData> {
+        if let Some(g) = guard { crate::focus::check_focus_guard(g).map_err(err)?; }
+        Ok(())
     }
 
     /// Name and description of every tool left after --tools/--exclude-tools.
@@ -836,14 +965,23 @@ impl Server {
             }).unwrap_or(serde_json::json!({"error": "discovery failed"}))
         };
         let target_for_ipc = { self.session.lock().unwrap().target(None).ok() };
-        let (windows, focused) = match &target_for_ipc {
+        let (native_windows, native_focused) = match &target_for_ipc {
             Some(t) => match (self.target_compositor(t), t.socket.parent()) {
                 (Some(k), Some(rt)) => (crate::compositor::windows(k, rt), crate::compositor::focused_window(k, rt)),
                 _ => (None, None),
             },
             None => (None, None),
         };
-        Ok(json_result(&serde_json::json!({"target": target_id, "layout_generation": generation, "outputs": outputs, "capabilities": caps, "windows": windows, "focused_window": focused, "windows_note": if windows.is_none() { "window/focus metadata not exposed by this compositor (null, not fabricated)" } else { "via compositor IPC" }})))
+        let active = crate::focus::active_window_x11();
+        let x11 = crate::focus::list_windows_x11();
+        let has_native_windows = native_windows.is_some();
+        let (windows, windows_note) = match (native_windows, x11["windows"].clone()) {
+            (Some(w), _) => (Some(w), "via compositor IPC".to_string()),
+            (None, serde_json::Value::Array(w)) => (Some(serde_json::Value::Array(w)), format!("x11/xwayland windows via EWMH _NET_CLIENT_LIST (native Wayland windows not exposed by this compositor): {}", x11["note"].as_str().unwrap_or("X11 query ok"))),
+            _ => (None, format!("window/focus metadata not exposed by this compositor (X11: {})", x11["error"].as_str().unwrap_or("unavailable"))),
+        };
+        let focused = native_focused.or_else(|| if active["window_id"].is_null() { None } else { Some(active.clone()) });
+        Ok(json_result(&serde_json::json!({"target": target_id, "layout_generation": generation, "outputs": outputs, "capabilities": caps, "windows": windows, "focused_window": focused, "active_window": active, "windows_source": if has_native_windows { "compositor-ipc" } else if x11["available"].as_bool() == Some(true) { "x11-ewmh" } else { "unavailable" }, "windows_note": windows_note})))
     }
 
     /// Wayland registry globals (interface + version) on the selected target's display.
@@ -857,13 +995,21 @@ impl Server {
     }
 
     /// Capture an output (or crop) as an MCP image with an exact shot_id coordinate transform.
-    #[tool(description = "Capture a screenshot: output/all geometry via crop, PNG/JPEG, bounded preview, optional logical-coordinate grid. Returns an MCP image plus shot_id and the exact image->logical mapping. An old shot_id is never rebound to a newer capture.", annotations(read_only_hint = true, destructive_hint = false, idempotent_hint = true))]
+    #[tool(description = "Capture a screenshot: output/all geometry via crop, PNG/JPEG/WebP, resize, quality, bounded preview, optional logical-coordinate grid. Returns an MCP image plus shot_id and the exact image->logical mapping. An old shot_id is never rebound to a newer capture.", annotations(read_only_hint = true, destructive_hint = false, idempotent_hint = true))]
     async fn screenshot(&self, Parameters(p): Parameters<ScreenshotParams>) -> Result<CallToolResult, ErrorData> {
+        let t_start = Instant::now();
         let want_cursor = p.include_cursor.unwrap_or(false);
         let target = { self.session.lock().unwrap().target(None).map_err(err)? };
         self.indicator_hide();
-        let cap = self.capture_any(&target, p.output.clone(), want_cursor).await?;
+        let cap = self.capture_any(&target, p.output.clone(), want_cursor, p.fresh_wait_ms).await?;
+        let capture_ms = t_start.elapsed().as_secs_f64() * 1000.0;
         let cursor_composited = cap.cursor_composited;
+        let portal_wait_ms = cap.portal_wait_ms;
+        let portal_convert_ms = cap.portal_convert_ms;
+        let portal_cached = cap.portal_cached;
+        let frame_seq = cap.frame_seq;
+        let frame_age_ms = cap.frame_age_ms;
+        let capture_dims = (cap.width, cap.height);
         let mut img = RgbaImage::from_raw(cap.width, cap.height, cap.rgba).ok_or_else(|| err("capture buffer size mismatch"))?;
         // Sync the layout generation with this capture (full discovery), so the
         // stored shot carries the generation its pixels belong to.
@@ -873,6 +1019,7 @@ impl Server {
             image_width: img.width(), image_height: img.height(),
             crop_logical: cap.output.logical, crop_exact: None, layout_generation: 0, captured_at_ms: now_ms(),
         };
+        let t_crop = Instant::now();
         if let Some(c) = p.crop {
             if c.width <= 0 || c.height <= 0 { return Err(err("crop width/height must be positive")); }
             // Map logical crop -> pixels via full-output transform.
@@ -893,7 +1040,9 @@ impl Server {
             img = image::imageops::crop_imm(&img, px, py, pw, ph).to_image();
             transform.image_width = img.width(); transform.image_height = img.height();
         }
-        let (bytes, mime, display_img) = encode_image(&img, p.format.as_deref().unwrap_or("png"), p.max_dimension).map_err(err)?;
+        let crop_ms = t_crop.elapsed().as_secs_f64() * 1000.0;
+        let fmt = p.format.as_deref().unwrap_or("png");
+        let (bytes, mime, display_img, enc_timings) = encode_image_ext(&img, fmt, p.max_dimension, p.width, p.height, p.quality).map_err(err)?;
         // The stored shot IS the returned image: one shot_id always identifies exactly
         // the pixels the caller received. Omit max_dimension for native resolution.
         transform.image_width = display_img.width(); transform.image_height = display_img.height();
@@ -919,15 +1068,43 @@ impl Server {
             }
         }
         let (bytes, mime) = if p.grid == Some(true) || p.marks == Some(true) {
-            let (b, m, _) = encode_image(&out_img, p.format.as_deref().unwrap_or("png"), None).map_err(err)?; (b, m)
+            let (b, m, _) = encode_image(&out_img, fmt, None).map_err(err)?; (b, m)
         } else { (bytes, mime) };
-        let meta = serde_json::json!({
+        let t_b64 = Instant::now();
+        let b64 = STANDARD.encode(&bytes);
+        let base64_ms = t_b64.elapsed().as_secs_f64() * 1000.0;
+        let mut meta = serde_json::json!({
             "shot_id": stored.shot_id, "target": target.id, "output": stored.output,
             "transform": returned, "marks": marks_meta, "cursor_composited": cursor_composited,
+            "format": mime, "bytes": bytes.len(), "base64_bytes": b64.len(),
+            "capture_dimensions": capture_dims,
+            "frame": {
+                "seq": frame_seq, "age_ms": frame_age_ms, "cached": portal_cached,
+                "wait_ms": portal_wait_ms, "convert_ms": portal_convert_ms,
+            },
+            "timings_ms": {
+                "capture": capture_ms, "portal_wait": portal_wait_ms, "portal_convert": portal_convert_ms,
+                "crop": crop_ms, "scale": enc_timings.scale_ms, "encode": enc_timings.encode_ms,
+                "base64": base64_ms, "serialize": 0.0, "dispatch_total": t_start.elapsed().as_secs_f64() * 1000.0,
+            },
+            "portal_metrics": {
+                "sessions_created": crate::portal_session::PORTAL_SESSIONS_CREATED.load(std::sync::atomic::Ordering::Relaxed),
+                "pipewire_streams_created": crate::portal_session::PIPEWIRE_STREAMS_CREATED.load(std::sync::atomic::Ordering::Relaxed),
+                "frames_received": crate::portal_session::FRAMES_RECEIVED.load(std::sync::atomic::Ordering::Relaxed),
+                "capture_requests": crate::portal_session::CAPTURE_REQUESTS.load(std::sync::atomic::Ordering::Relaxed),
+                "cache_hits": crate::portal_session::CAPTURE_CACHE_HITS.load(std::sync::atomic::Ordering::Relaxed),
+            },
             "note": "Coordinates for actions: use space='screenshot' with this shot_id and pixel coordinates of the returned image, or space='logical'. Marks come only from OCR text in this shot; unlabeled icons are not identified."
         });
+        let t_ser = Instant::now();
+        let _ = serde_json::to_string_pretty(&meta).unwrap_or_default();
+        let serialize_ms = t_ser.elapsed().as_secs_f64() * 1000.0;
+        if let Some(t) = meta.get_mut("timings_ms").and_then(|v| v.as_object_mut()) {
+            t.insert("serialize".into(), serde_json::json!(serialize_ms));
+            t.insert("dispatch_total".into(), serde_json::json!(t_start.elapsed().as_secs_f64() * 1000.0));
+        }
         Ok(CallToolResult::success(vec![
-            ContentBlock::image(STANDARD.encode(&bytes), mime),
+            ContentBlock::image(b64, mime),
             ContentBlock::text(serde_json::to_string_pretty(&meta).unwrap()),
         ]))
     }
@@ -938,6 +1115,7 @@ impl Server {
         let target = self.active_target(p.target.as_deref())?;
         let ((lx, ly), _, extent, origin) = self.layout_then_resolve(&target, &p)?;
         let dev = self.input_for_async(&target).await?;
+        self.touch_input_activity();
         let route = { let mut d = dev.lock().unwrap(); d.move_absolute(lx - origin.0 as f64, ly - origin.1 as f64, extent.0, extent.1).map_err(err)?; d.route() };
         Ok(self.with_observe(serde_json::json!({"dispatched": true, "action": "move", "target": target.id, "logical": [lx, ly], "route": route}), &p.observe).await)
     }
@@ -950,9 +1128,11 @@ impl Server {
         // Validate button, modifiers and coordinates before dispatching anything.
         let code = crate::input::button_code(p.button.as_deref().unwrap_or("left")).map_err(err)?;
         for m in p.modifiers.as_deref().unwrap_or(&[]) { crate::input::named_key(m).map_err(err)?; if crate::input::modifier_mask(m).is_none() { return Err(err(format!("'{m}' is not a modifier"))); } }
+        self.ensure_focus(&p.focus_guard)?;
         let target = self.active_target(p.point.target.as_deref())?;
         let ((lx, ly), _, extent, origin) = self.layout_then_resolve(&target, &p.point)?;
         let dev = self.input_for_async(&target).await?;
+        self.touch_input_activity();
         let modifiers: Vec<String> = p.modifiers.clone().unwrap_or_default();
         let long_press = capped_duration(p.long_press_ms, 30);
         // The sequence (with its sleeps) runs on a blocking thread; on any
@@ -962,11 +1142,13 @@ impl Server {
             let run = (|| -> Result<(), String> {
                 d.move_absolute(lx - origin.0 as f64, ly - origin.1 as f64, extent.0, extent.1)?;
                 for m in &modifiers { d.hold_key(m)?; }
-                for _ in 0..count {
+                for i in 0..count {
                     d.button(code, true)?;
                     std::thread::sleep(std::time::Duration::from_millis(long_press));
                     d.button(code, false)?;
-                    std::thread::sleep(std::time::Duration::from_millis(70));
+                    // Keep the inter-click gap for multi-clicks, but do not add
+                    // an artificial trailing delay after the last release.
+                    if i + 1 < count { std::thread::sleep(std::time::Duration::from_millis(70)); }
                 }
                 Ok(())
             })();
@@ -995,6 +1177,7 @@ impl Server {
         for w in p.waypoints.as_deref().unwrap_or(&[]) { points.push(resolve_validated(w)?); }
         points.push((tx, ty));
         let dev = self.input_for_async(&target).await?;
+        self.touch_input_activity();
         let duration = capped_duration(p.duration_ms, 350);
         let dwell = capped_duration(p.dwell_ms, 0);
         let has_dwell = p.dwell_ms.is_some();
@@ -1040,6 +1223,7 @@ impl Server {
             _ => return Err(err("scroll requires both x and y, or neither")),
         };
         let dev = self.input_for_async(&target).await?;
+        self.touch_input_activity();
         let granularity = tokio::task::spawn_blocking(move || -> Result<String, String> {
             let mut d = dev.lock().unwrap();
             if let Some((lx, ly)) = resolved { d.move_absolute(lx - origin.0 as f64, ly - origin.1 as f64, extent.0, extent.1)?; }
@@ -1051,9 +1235,11 @@ impl Server {
     /// Explicit mouse button down/up held across calls (owned by this server).
     #[tool(description = "Press or release a mouse button and hold it across calls. Only buttons pressed by this server are tracked/released.", annotations(destructive_hint = true))]
     async fn mouse_button(&self, Parameters(p): Parameters<MouseButtonParams>) -> Result<CallToolResult, ErrorData> {
+        self.ensure_focus(&p.focus_guard)?;
         let target = self.active_target(p.target.as_deref())?;
         let code = crate::input::button_code(&p.button).map_err(err)?;
         let dev = self.input_for_async(&target).await?;
+        self.touch_input_activity();
         { let mut d = dev.lock().unwrap(); d.button(code, p.pressed).map_err(err)?; }
         Ok(self.with_observe(serde_json::json!({"dispatched": true, "action": "mouse_button", "target": target.id, "button": p.button, "pressed": p.pressed}), &p.observe).await)
     }
@@ -1065,9 +1251,12 @@ impl Server {
         // Validate everything first.
         let mut resolved = Vec::new();
         for k in &p.keys { resolved.push((k.clone(), crate::input::named_key(k).map_err(err)?)); }
+        self.ensure_focus(&p.focus_guard)?;
         let target = self.active_target(p.target.as_deref())?;
         let dev = self.input_for_async(&target).await?;
+        self.touch_input_activity();
         let repeat = p.repeat.unwrap_or(1).min(100);
+        let tap_ms = capped_duration(p.tap_ms, 0);
         tokio::task::spawn_blocking(move || -> Result<(), String> {
             let mut d = dev.lock().unwrap();
             // Track everything pressed in this chord so an error midway
@@ -1085,9 +1274,9 @@ impl Server {
                     }
                     if let Some((name, (code, shift))) = last.first() {
                         if resolved.len() == 1 && crate::input::modifier_mask(name).is_some() {
-                            d.key_event(*code, true, 0)?; d.key_event(*code, false, 0)?;
+                            d.key_event(*code, true, 0)?; if tap_ms > 0 { std::thread::sleep(std::time::Duration::from_millis(tap_ms)); } d.key_event(*code, false, 0)?;
                         } else {
-                            d.key_event(*code, true, if *shift { 1 } else { 0 })?; d.key_event(*code, false, if *shift { 1 } else { 0 })?;
+                            d.key_event(*code, true, if *shift { 1 } else { 0 })?; if tap_ms > 0 { std::thread::sleep(std::time::Duration::from_millis(tap_ms)); } d.key_event(*code, false, if *shift { 1 } else { 0 })?;
                         }
                     }
                     for (name, (code, _)) in mods.iter().rev() {
@@ -1109,8 +1298,10 @@ impl Server {
     #[tool(description = "Hold (pressed=true) or release keys/modifiers across calls. Releasing a key this server does not hold is an error. Keymap is never replaced while keys are held.", annotations(destructive_hint = true))]
     async fn key_hold(&self, Parameters(p): Parameters<KeyHoldParams>) -> Result<CallToolResult, ErrorData> {
         for k in &p.keys { crate::input::named_key(k).map_err(err)?; }
+        self.ensure_focus(&p.focus_guard)?;
         let target = self.active_target(p.target.as_deref())?;
         let dev = self.input_for_async(&target).await?;
+        self.touch_input_activity();
         {
             let mut d = dev.lock().unwrap();
             for k in &p.keys {
@@ -1124,7 +1315,9 @@ impl Server {
     #[tool(description = "Type Unicode text. mode='keys': virtual keyboard (preflighted; partial-dispatch errors never replay). mode='paste': clipboard-assisted, restores prior clipboard when preservable.", annotations(destructive_hint = true))]
     async fn type_text(&self, Parameters(p): Parameters<TypeTextParams>) -> Result<CallToolResult, ErrorData> {
         let mode = p.mode.as_deref().unwrap_or("keys");
+        self.ensure_focus(&p.focus_guard)?;
         let target = self.active_target(p.target.as_deref())?;
+        self.touch_input_activity();
         match mode {
             "keys" => {
                 let dev = self.input_for_async(&target).await?;
@@ -1168,9 +1361,105 @@ impl Server {
         }
     }
 
+    /// Report the active X11/XWayland window (EWMH).
+    #[tool(description = "Report the active X11/XWayland window via EWMH _NET_ACTIVE_WINDOW (title, WM_CLASS, pid, geometry, mapped). Useful to verify game focus before input; native Wayland windows may return window_id=null when the stale X11 active id is unmapped.", annotations(read_only_hint = true, destructive_hint = false, idempotent_hint = true))]
+    async fn active_window(&self) -> Result<CallToolResult, ErrorData> {
+        Ok(json_result(&crate::focus::active_window_x11()))
+    }
+
+    /// Relative pointer movement (dx/dy) via portal NotifyPointerMotion or native virtual pointer.
+    #[tool(description = "Move the pointer relatively by dx/dy logical pixels without absolute coordinates. Portal targets use RemoteDesktop.NotifyPointerMotion; native targets use the virtual pointer relative motion. Optional steps/interval_ms split smooth motion.", annotations(destructive_hint = true))]
+    async fn move_relative(&self, Parameters(p): Parameters<MoveRelativeParams>) -> Result<CallToolResult, ErrorData> {
+        if !(p.dx.is_finite() && p.dy.is_finite()) { return Err(err("move_relative dx/dy must be finite")); }
+        let steps = p.steps.unwrap_or(1);
+        if steps == 0 || steps > 1000 { return Err(err("move_relative steps must be 1-1000")); }
+        let interval_ms = p.interval_ms.unwrap_or(0).min(1000);
+        self.ensure_focus(&p.focus_guard)?;
+        let target = self.active_target(p.target.as_deref())?;
+        let dev = self.input_for_async(&target).await?;
+        self.touch_input_activity();
+        let (dx, dy) = (p.dx, p.dy);
+        let (sx, sy) = (dx / steps as f64, dy / steps as f64);
+        let route = tokio::task::spawn_blocking(move || -> Result<String, String> {
+            let mut d = dev.lock().unwrap();
+            for i in 0..steps {
+                let (mx, my) = if i + 1 == steps { (dx - sx * (steps - 1) as f64, dy - sy * (steps - 1) as f64) } else { (sx, sy) };
+                d.move_relative(mx, my)?;
+                if interval_ms > 0 && i + 1 < steps { std::thread::sleep(std::time::Duration::from_millis(interval_ms)); }
+            }
+            Ok(d.route())
+        }).await.map_err(|e| err(e.to_string()))?.map_err(err)?;
+        Ok(self.with_observe(serde_json::json!({"dispatched": true, "action": "move_relative", "target": target.id, "dx": p.dx, "dy": p.dy, "steps": steps, "interval_ms": interval_ms, "route": route}), &p.observe).await)
+    }
+
+    /// Raw evdev keycodes independent of the active layout.
+    #[tool(description = "Send raw Linux evdev key codes (physical key positions; independent of ru/us layout). codes=[...] with pressed=true holds them, pressed=false releases held codes, and omitting pressed taps each code for tap_ms (default 60 ms). release_all also releases held keycodes.", annotations(destructive_hint = true))]
+    async fn keycode(&self, Parameters(p): Parameters<KeycodeParams>) -> Result<CallToolResult, ErrorData> {
+        if p.codes.is_empty() || p.codes.len() > 32 { return Err(err("keycode needs 1-32 codes")); }
+        for c in &p.codes { if *c == 0 || *c > 767 { return Err(err(format!("invalid evdev keycode {c} (1-767)"))); } }
+        self.ensure_focus(&p.focus_guard)?;
+        let target = self.active_target(p.target.as_deref())?;
+        let dev = self.input_for_async(&target).await?;
+        self.touch_input_activity();
+        let codes = p.codes.clone();
+        let pressed = p.pressed;
+        let tap_ms = capped_duration(p.tap_ms, 60);
+        let route = tokio::task::spawn_blocking(move || -> Result<String, String> {
+            let mut d = dev.lock().unwrap();
+            match pressed {
+                Some(true) => { for c in &codes { d.key_event_pub(*c, true)?; } }
+                Some(false) => { for c in &codes { d.keycode_release(*c)?; } }
+                None => {
+                    for c in &codes {
+                        d.key_event_pub(*c, true)?;
+                        std::thread::sleep(std::time::Duration::from_millis(tap_ms));
+                        d.key_event_pub(*c, false)?;
+                    }
+                }
+            }
+            Ok(d.route())
+        }).await.map_err(|e| err(e.to_string()))?.map_err(err)?;
+        Ok(self.with_observe(serde_json::json!({"dispatched": true, "action": "keycode", "target": target.id, "codes": p.codes, "pressed": p.pressed, "tap_ms": p.tap_ms, "route": route}), &p.observe).await)
+    }
+
+    /// Diagnostic telemetry: portal/session counters, process CPU/RAM, held inputs.
+    #[tool(description = "Diagnostic telemetry: portal session/PipeWire stream/capture/frame counters, process RSS and CPU time, held-input summary, active config and tool count. Proves whether the portal/PipeWire stream is reused across screenshots and exposes watchdog settings.", annotations(read_only_hint = true, destructive_hint = false, idempotent_hint = true))]
+    async fn metrics(&self) -> Result<CallToolResult, ErrorData> {
+        use std::sync::atomic::Ordering as O;
+        let rss_kb = std::fs::read_to_string("/proc/self/statm").ok().and_then(|s| s.split_whitespace().nth(1).and_then(|v| v.parse::<u64>().ok())).map(|pages| pages * (unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as u64 / 1024));
+        let cpu_time_ms = std::fs::read_to_string("/proc/self/stat").ok().and_then(|s| {
+            let after = s.rsplit_once(')').map(|(_, r)| r.trim().to_string())?;
+            let fields: Vec<&str> = after.split_whitespace().collect();
+            let utime: u64 = fields.get(11)?.parse().ok()?;
+            let stime: u64 = fields.get(12)?.parse().ok()?;
+            let ticks = unsafe { libc::sysconf(libc::_SC_CLK_TCK) }.max(1) as f64;
+            Some((((utime + stime) as f64) / ticks * 1000.0) as u64)
+        });
+        let held: Vec<serde_json::Value> = self.inputs.lock().unwrap_or_else(|e| e.into_inner()).iter().map(|(id, dev)| {
+            let d = dev.lock().unwrap_or_else(|e| e.into_inner());
+            serde_json::json!({"target": id, "has_held": d.has_held(), "route": d.route()})
+        }).collect();
+        let cfg = crate::config::get();
+        Ok(json_result(&serde_json::json!({
+            "portal": {
+                "sessions_created": crate::portal_session::PORTAL_SESSIONS_CREATED.load(O::Relaxed),
+                "pipewire_streams_created": crate::portal_session::PIPEWIRE_STREAMS_CREATED.load(O::Relaxed),
+                "frames_received": crate::portal_session::FRAMES_RECEIVED.load(O::Relaxed),
+                "capture_requests": crate::portal_session::CAPTURE_REQUESTS.load(O::Relaxed),
+                "cache_hits": crate::portal_session::CAPTURE_CACHE_HITS.load(O::Relaxed),
+            },
+            "process": {"rss_kb": rss_kb, "cpu_time_ms": cpu_time_ms},
+            "held_input": held,
+            "config": {"portal": cfg.portal, "capture_fresh_wait_ms": cfg.capture_fresh_wait_ms, "hold_watchdog_ms": cfg.hold_watchdog_ms, "indicator": cfg.indicator},
+            "tools": self.tool_list().len(),
+            "note": "Counters are process-local since this server started; portals/streams_created staying at 1 across repeated screenshots proves PipeWire stream reuse."
+        })))
+    }
+
     /// Release all input held by this server on the active target.
     #[tool(description = "Release every button/key/touch contact this server holds on the active target. Does not touch the user's physical input.", annotations(destructive_hint = true))]
     async fn release_all(&self, Parameters(p): Parameters<TargetOptParams>) -> Result<CallToolResult, ErrorData> {
+        self.touch_input_activity();
         let target = self.active_target(p.target.as_deref())?;
         let dev = self.inputs.lock().unwrap().get(&target.id).cloned();
         let released = match dev {
@@ -1286,7 +1575,7 @@ impl Server {
     /// Combined observation: screenshot + bounded accessibility snapshot (no implicit activation).
     #[tool(description = "One observation: screenshot image plus a bounded accessibility tree when available. Tree unavailability is reported separately; no window is activated.", annotations(read_only_hint = true, destructive_hint = false, idempotent_hint = true))]
     async fn get_app_state(&self, Parameters(p): Parameters<AppStateParams>) -> Result<CallToolResult, ErrorData> {
-        let shot_res = self.screenshot(Parameters(ScreenshotParams { output: None, format: Some("png".into()), max_dimension: p.max_dimension.or(Some(1024)), crop: None, grid: Some(false), include_cursor: Some(false), marks: Some(false) })).await?;
+        let shot_res = self.screenshot(Parameters(ScreenshotParams { output: None, format: Some("png".into()), max_dimension: p.max_dimension.or(Some(1024)), width: None, height: None, quality: None, fresh_wait_ms: None, crop: None, grid: Some(false), include_cursor: Some(false), marks: Some(false) })).await?;
         let target = self.active_target(None)?;
         let tree = match self.a11y_conn(&target).await {
             Ok(conn) => match crate::a11y::fetch_tree(&conn, &crate::a11y::TreeOpts { max_nodes: p.max_nodes.unwrap_or(200), max_depth: 6, timeout: std::time::Duration::from_secs(5), include_text: true }).await {
@@ -1296,7 +1585,10 @@ impl Server {
             Err(e) => serde_json::json!({"unavailable": format!("{e:?}")}),
         };
         let mut contents = Vec::new();
-        if let rmcp::model::CallToolResult { content, .. } = shot_res { contents.extend(content); }
+        {
+            let rmcp::model::CallToolResult { content, .. } = shot_res;
+            contents.extend(content);
+        }
         contents.push(ContentBlock::text(serde_json::to_string_pretty(&serde_json::json!({"accessibility": tree})).unwrap()));
         Ok(CallToolResult::success(contents))
     }
@@ -1864,6 +2156,16 @@ impl Server {
         let mut images: Vec<ContentBlock> = Vec::new();
         let mut completed = 0usize;
         for (i, step) in p.steps.iter().enumerate() {
+            let delay_ms = step.delay_ms.unwrap_or(0).min(60_000);
+            if delay_ms > 0 {
+                let mut remaining = std::time::Duration::from_millis(delay_ms);
+                let deadline = tokio::time::Instant::now() + remaining;
+                loop {
+                    remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                    if remaining.is_zero() { break; }
+                    tokio::time::sleep(remaining).await;
+                }
+            }
             let args = step.arguments.clone().unwrap_or(serde_json::json!({}));
             // The target this step actually dispatches on: its explicit
             // target, else the ACTIVE target now — never the trace-start
@@ -1881,7 +2183,7 @@ impl Server {
                     self.record_event("batch_step", serde_json::json!({"tool": step.tool, "target": step_target, "status": "ok"}), Some(args));
                     let text = res.content.iter().filter_map(|c| match c { ContentBlock::Text(t) => Some(t.text.as_str()), _ => None }).collect::<Vec<_>>().join(" ");
                     let result = serde_json::from_str::<serde_json::Value>(&text).unwrap_or(serde_json::Value::String(text));
-                    let mut entry = serde_json::json!({"step": i, "tool": step.tool, "status": "ok", "result": result});
+                    let mut entry = serde_json::json!({"step": i, "tool": step.tool, "status": "ok", "delay_ms": delay_ms, "result": result});
                     if let Some(img) = res.content.iter().find(|c| matches!(c, ContentBlock::Image(_))) { entry["image_index"] = images.len().into(); images.push(img.clone()); }
                     results.push(entry);
                     completed += 1;
@@ -2080,7 +2382,7 @@ impl Server {
         // transcribe-l7v.2) and match the recorded target/layout generation.
         for (idx, (tool, args)) in plan.iter().enumerate() {
             if !Self::batch_allowed(tool) { return Err(err(format!("replay step {} ({tool}) is not a dispatchable action tool; refusing before any replay step executes", idx + 1))); }
-            let step = BatchStep { tool: tool.clone(), arguments: Some(args.clone()) };
+            let step = BatchStep { tool: tool.clone(), arguments: Some(args.clone()), delay_ms: None };
             if let Err(e) = self.validate_batch_step(&step) { return Err(err(format!("replay step {} ({tool}) no longer validates, refusing before any replay step executes: {e:?}", idx + 1))); }
         }
         let mut executed = 0usize;

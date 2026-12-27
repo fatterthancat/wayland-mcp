@@ -176,7 +176,10 @@ impl Dispatch<ext_image_copy_capture_frame_v1::ExtImageCopyCaptureFrameV1, ()> f
     }
 }
 
-pub struct Captured { pub rgba: Vec<u8>, pub width: u32, pub height: u32, pub output: OutputInfo, pub cursor_composited: bool }
+pub struct Captured {
+    pub rgba: Vec<u8>, pub width: u32, pub height: u32, pub output: OutputInfo, pub cursor_composited: bool,
+    pub portal_wait_ms: f64, pub portal_convert_ms: f64, pub portal_cached: bool, pub frame_seq: u64, pub frame_age_ms: u64,
+}
 
 pub fn capture_output(spec: &TargetSpec, output_name: Option<&str>) -> Result<Captured, String> { capture_output_cursor(spec, output_name, false) }
 pub fn capture_output_cursor(spec: &TargetSpec, output_name: Option<&str>, cursor: bool) -> Result<Captured, String> { capture_output_via(spec, output_name, cursor, false) }
@@ -276,7 +279,7 @@ fn capture_output_via(spec: &TargetSpec, output_name: Option<&str>, cursor: bool
         rgba = flipped;
     }
     let (rgba, width, height) = apply_output_transform(rgba, width, height, output.transform_code);
-    Ok(Captured { rgba, width, height, output, cursor_composited: cursor })
+    Ok(Captured { rgba, width, height, output, cursor_composited: cursor, portal_wait_ms: 0.0, portal_convert_ms: 0.0, portal_cached: false, frame_seq: 0, frame_age_ms: 0 })
 }
 
 /// Apply the wl_output transform so returned pixels are in upright logical
