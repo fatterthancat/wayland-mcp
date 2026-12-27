@@ -123,6 +123,7 @@ switched via AccountsService). KWin's dialog is a single Allow/Deny prompt.
 | KDE portal pointer | KDE Plasma 6.8.1 VM | click works on Qt (System Settings) and the GTK4 fixture (3 fresh fixtures, every click registered) |
 | KDE clipboard | KDE Plasma 6.8.1 VM | native `ext_data_control` roundtrip passes; paste `pasted-kde-✓` lands (`paste_consumed:true`), copy reads it back, both restore `PRIOR-kde`; nothing-selected copy → `copied:false`; paste into a button → `paste_consumed:false` (failed before the Klipper settle fix); `clipboard_write` + ctrl+v types `héllo ✓` |
 | KDE portal orphan timeout | KDE Plasma 6.8.1 VM, real portal | orphaned dialog closed at +15 s; fresh session recovers |
+| KDE portal persistence | KDE Plasma 6.6.7 host, real portal | opt-in 0600 token; 10/10 MCP reconnects screenshot+input with no dialog; 3 concurrent workers; revocation clears/rotates token and re-prompts; `/mcps` disconnect releases portal+PipeWire; `portal_persistence.py` |
 | evdev touch | niri on virtio-multitouch VM | tap/swipe/pinch pass, bogus-mapping refusals pass; indicator empty input-region bug found and fixed |
 | Physical host touchscreen | not run | host hardware unvalidated (evdev backend verified in the VM above) |
 

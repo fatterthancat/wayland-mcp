@@ -10,6 +10,11 @@ pub struct Config {
     pub portal: bool,
     /// How long portal establishment waits for the consent dialog.
     pub portal_timeout_ms: u64,
+    /// Opt into persisting the RemoteDesktop/ScreenCast permission with KDE
+    /// PersistMode::ExplicitlyRevoked and a local restore token (0600).
+    pub portal_persist: bool,
+    /// Restore-token file override (default: $XDG_STATE_HOME/wayland-mcp/portal-restore-token).
+    pub portal_token_file: Option<PathBuf>,
     /// Verified uinput touchscreen mapping, `/dev/input/eventN:WIDTHxHEIGHT@OUTPUT`.
     pub touch_uinput: Option<String>,
     /// OCR model directory override.
@@ -32,7 +37,7 @@ pub struct Config {
 
 impl Default for Config {
     fn default() -> Self {
-        Self { portal: false, portal_timeout_ms: 150_000, touch_uinput: None, ocr_dir: None, indicator: true, indicator_history: 5, indicator_ttl_ms: 5000, capture_fresh_wait_ms: 25, hold_watchdog_ms: 30_000, sandbox_compositor: None, sandbox_output: None, sandbox_window: false }
+        Self { portal: false, portal_timeout_ms: 120_000, portal_persist: false, portal_token_file: None, touch_uinput: None, ocr_dir: None, indicator: true, indicator_history: 5, indicator_ttl_ms: 5000, capture_fresh_wait_ms: 25, hold_watchdog_ms: 30_000, sandbox_compositor: None, sandbox_output: None, sandbox_window: false }
     }
 }
 

@@ -1,7 +1,7 @@
 # wayland-mcp fork notes (fatterthancat/wayland-mcp)
 
 Base: upstream `alex-oleshkevich/wayland-mcp` **v0.6.0** (commit `96131e6`).
-Fork version: **0.6.1-fork.1**. Target: KDE Plasma Wayland + XWayland/Proton
+Fork version: **0.6.1-fork.2**. Target: KDE Plasma Wayland + XWayland/Proton
 desktop/game computer-use, with the existing OpenCode profile.
 
 ## What changed relative to v0.6.0
@@ -91,7 +91,7 @@ desktop/game computer-use, with the existing OpenCode profile.
 ## Usage
 
 ```bash
-wayland-mcp --portal --profile game --capture-fresh-wait-ms 25 --hold-watchdog-ms 30000
+wayland-mcp --portal --portal-persist --profile game --capture-fresh-wait-ms 25 --hold-watchdog-ms 30000
 wayland-mcp --portal --tools desktop_info,active_window,screenshot,move,move_relative,click,mouse_button,key,keycode,key_hold,release_all,type_text,scroll,drag,clipboard_read,clipboard_write,batch,wait,wait_screen,metrics
 ```
 
@@ -106,6 +106,57 @@ GTA guard example:
 ```json
 {"tool":"keycode","arguments":{"codes":[103],"tap_ms":80,"focus_guard":{"window_title":"Grand Theft Auto V"}}}
 ```
+
+### P0 — opt-in KDE portal persistence (v0.6.1-fork.2, 2026-12-28)
+
+- `--portal-persist` / `WAYLAND_MCP_PORTAL_PERSIST=1` (requires `--portal`,
+  off by default): `RemoteDesktop.SelectDevices` is called with
+  `PersistMode::ExplicitlyRevoked` and the stored `restore_token`.
+  `ScreenCast.SelectSources` intentionally does **not** carry persistence:
+  xdg-desktop-portal 1.21.1 rejects `persist_mode != 0`/`restore_token` on
+  ScreenCast for a RemoteDesktop session (`"Remote desktop sessions cannot
+  persist"`); KDE/portal docs confirm only `SelectDevices` is honoured.
+- Token file: `$XDG_STATE_HOME/wayland-mcp/portal-restore-token` (fallback
+  `$HOME/.local/state/...`), or `--portal-token-file PATH`. Written atomically
+  (temp + fsync + rename) with mode **0600**; parent directory is private 0700.
+  Read refuses symlinks, non-owned files, group/other bits, malformed JSON,
+  non-UUID tokens, or unsupported versions. The token value is never logged or
+  exposed in metrics/tool output.
+- A cross-process `flock` on `.<token>.lock` serializes token read/restore/update
+  around portal establishment, so concurrent MCP workers do not consume the
+  single-use restore token simultaneously.
+- Every successful persistent `Start` takes the portal's returned
+  `restore_token` and refreshes the local file (same UUID after restore, or a
+  new UUID when the old permission was revoked); if the portal returns no
+  token (user unchecked restore/permission not persisted) the local token is
+  cleared. On portal `Closed`/revocation or a dead session the token is
+  cleared so the next connection asks the user for fresh consent. A denied
+  consent clears a stale token; timeout/denial return explicit
+  `portal consent was not granted ... no session was established and no
+  fallback will be attempted` errors. No auto-approver, mega-auth toggle or
+  bypass exists.
+- Timeouts are split: default portal consent timeout **120000 ms**
+  (`--portal-timeout-ms`); the OpenCode `wayland_mcp` server execution timeout
+  is set to **180000 ms** in `~/.config/opencode/opencode.json` (60 s headroom).
+- Graceful cleanup: `Cmd::Shutdown`/MCP EOF stops PipeWire and explicitly calls
+  `Session::close()` (≤2 s); `PortalHandle::shutdown` waits up to 2.5 s for the
+  actor to finish. `metrics`/`portal_metrics` expose persistence counters
+  (restore attempts, token returned/saved/cleared, startup ms, per-session
+  persistence flags).
+- Installed KDE support checked: Plasma/KWin **6.6.7**, xdg-desktop-portal
+  **1.21.1**, xdg-desktop-portal-kde **6.6.7** (ScreenCast version 4,
+  RemoteDesktop version 2); KDE restore support exists and was fixed in 6.6.6,
+  so no long-lived daemon is needed. Live proof is in `PORTAL_PERSISTENCE.md`
+  and `.vmtest/portal_persistence.py`.
+- Verification summary: initial consent was approved by the user manually;
+  token stored 0600; 10/10 fresh MCP reconnects performed screenshot + input
+  (startup 20–26 ms, no dialog), portal sessions 2→3→2, PipeWire capture nodes
+  0→1→0; 3 concurrent MCP workers OK; revocation via PermissionStore forced a
+  fresh consent dialog, returning the clear timeout error, and user re-approval
+  produced a rotated token with 3/3 reconnects OK; `/mcps`-equivalent OpenCode
+  API disconnect killed the MCP process and released the portal leaf session
+  and PipeWire node in ~50 ms; reconnect + screenshot worked again. Raw masked
+  evidence: `.vmtest/portal-evidence/`.
 
 ## Verified measurements (trv, RTX/KWin 6.6.7, 2026-12-27)
 

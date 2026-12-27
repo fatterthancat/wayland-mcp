@@ -1093,6 +1093,11 @@ impl Server {
                 "frames_received": crate::portal_session::FRAMES_RECEIVED.load(std::sync::atomic::Ordering::Relaxed),
                 "capture_requests": crate::portal_session::CAPTURE_REQUESTS.load(std::sync::atomic::Ordering::Relaxed),
                 "cache_hits": crate::portal_session::CAPTURE_CACHE_HITS.load(std::sync::atomic::Ordering::Relaxed),
+                "restore_attempts": crate::portal_session::PORTAL_RESTORE_ATTEMPTS.load(std::sync::atomic::Ordering::Relaxed),
+                "restore_tokens_returned": crate::portal_session::PORTAL_RESTORE_TOKEN_RETURNED.load(std::sync::atomic::Ordering::Relaxed),
+                "tokens_saved": crate::portal_session::PORTAL_TOKENS_SAVED.load(std::sync::atomic::Ordering::Relaxed),
+                "tokens_cleared": crate::portal_session::PORTAL_TOKENS_CLEARED.load(std::sync::atomic::Ordering::Relaxed),
+                "last_start_ms": crate::portal_session::PORTAL_LAST_START_MS.load(std::sync::atomic::Ordering::Relaxed),
             },
             "note": "Coordinates for actions: use space='screenshot' with this shot_id and pixel coordinates of the returned image, or space='logical'. Marks come only from OCR text in this shot; unlabeled icons are not identified."
         });
@@ -1440,6 +1445,19 @@ impl Server {
             serde_json::json!({"target": id, "has_held": d.has_held(), "route": d.route()})
         }).collect();
         let cfg = crate::config::get();
+        let portal_sessions: Vec<serde_json::Value> = self.portals.lock().unwrap_or_else(|e| e.into_inner()).iter().map(|(id, h)| {
+            serde_json::json!({
+                "target": id,
+                "dead_reason": h.dead_reason(),
+                "persistence": {
+                    "enabled": h.persistence.enabled,
+                    "token_supplied": h.persistence.token_supplied,
+                    "token_returned": h.persistence.token_returned,
+                    "token_updated": h.persistence.token_updated,
+                    "startup_ms": h.persistence.startup_ms,
+                }
+            })
+        }).collect();
         Ok(json_result(&serde_json::json!({
             "portal": {
                 "sessions_created": crate::portal_session::PORTAL_SESSIONS_CREATED.load(O::Relaxed),
@@ -1447,10 +1465,16 @@ impl Server {
                 "frames_received": crate::portal_session::FRAMES_RECEIVED.load(O::Relaxed),
                 "capture_requests": crate::portal_session::CAPTURE_REQUESTS.load(O::Relaxed),
                 "cache_hits": crate::portal_session::CAPTURE_CACHE_HITS.load(O::Relaxed),
+                "restore_attempts": crate::portal_session::PORTAL_RESTORE_ATTEMPTS.load(O::Relaxed),
+                "restore_tokens_returned": crate::portal_session::PORTAL_RESTORE_TOKEN_RETURNED.load(O::Relaxed),
+                "tokens_saved": crate::portal_session::PORTAL_TOKENS_SAVED.load(O::Relaxed),
+                "tokens_cleared": crate::portal_session::PORTAL_TOKENS_CLEARED.load(O::Relaxed),
+                "last_start_ms": crate::portal_session::PORTAL_LAST_START_MS.load(O::Relaxed),
+                "sessions": portal_sessions,
             },
             "process": {"rss_kb": rss_kb, "cpu_time_ms": cpu_time_ms},
             "held_input": held,
-            "config": {"portal": cfg.portal, "capture_fresh_wait_ms": cfg.capture_fresh_wait_ms, "hold_watchdog_ms": cfg.hold_watchdog_ms, "indicator": cfg.indicator},
+            "config": {"portal": cfg.portal, "portal_timeout_ms": cfg.portal_timeout_ms, "portal_persist": cfg.portal_persist, "portal_token_file_configured": cfg.portal_token_file.is_some(), "capture_fresh_wait_ms": cfg.capture_fresh_wait_ms, "hold_watchdog_ms": cfg.hold_watchdog_ms, "indicator": cfg.indicator},
             "tools": self.tool_list().len(),
             "note": "Counters are process-local since this server started; portals/streams_created staying at 1 across repeated screenshots proves PipeWire stream reuse."
         })))

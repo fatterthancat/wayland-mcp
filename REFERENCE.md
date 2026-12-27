@@ -57,7 +57,7 @@ these do not by themselves change exit 0.
 | Sandboxes, selected targets, owned app ids/logs | Connection-scoped: each call starts on host; cleanup stops owned apps/sandboxes. Use persistent MCP stdio for their lifecycle. |
 | Retained shots, layout tracking and shot-based OCR/diffs/input | Connection-scoped: prior-call shot ids are invalid. Use transform-based logical coordinates, same-call OCR marks or a persistent MCP connection. |
 | Held input and clipboard ownership | Released/closed at call cleanup. Complete gestures/chords, paste mode where supported, or one batch can keep related actions together. Clipboard-manager persistence is not guaranteed. |
-| Portal approval, backend devices and indicator | Connection-scoped: closed at cleanup; a new portal call can ask again. One batch can share consent across its allowed steps. |
+| Portal approval, backend devices and indicator | Connection-scoped: closed at cleanup; a new portal call asks again unless `--portal-persist` reuses the 0600 restore token (first consent is always user-approved; revocation re-prompts). One batch can share consent across its allowed steps. |
 | Active traces and recording handles | Connection-scoped: start/stop cannot span shell calls; recordings stop at cleanup. Use persistent MCP stdio. Disk artifacts remain readable; trace replay still validates target/layout/arguments. |
 | Batch result references and image export | Batch prevalidates static arguments and permits only its action whitelist. Step results are returned as parsed JSON and step images (e.g. `screenshot`) are appended to the batch response with an `image_index`, but later steps cannot reference earlier results (use the returned `shot_id` in a following call). |
 

@@ -49,7 +49,8 @@ Additional images are skipped with a notice; `-o` fails if no image is returned.
 Without `-o`, image bytes are not printed: save and view the file.
 
 All subcommands accept the server's global flags: `--tools A,B`,
-`--exclude-tools A,B`, `--portal`, `--portal-timeout-ms MS`, `--touch-uinput MAPPING`,
+`--exclude-tools A,B`, `--portal`, `--portal-persist`, `--portal-timeout-ms MS`,
+`--portal-token-file PATH`, `--touch-uinput MAPPING`,
 `--ocr-dir DIR`, `--no-indicator`, `--indicator-history N`, `--indicator-ttl-ms MS` (default 5000). Filters affect listing, schemas and dispatch,
 including batch/replay; unknown filter names fail startup. `--help` describes
 flags and environment variables. Without a subcommand, the binary runs a
@@ -141,7 +142,9 @@ not shared by later invocations:
 - Launched app ownership, app ids and captured logs: cleanup stops owned apps;
   another call cannot list/log/stop/restart them. Existing external apps remain.
 - Portal sessions/consent, input devices and activity indicator: cleanup closes
-  them; a later portal call may need fresh user approval.
+  them; a later portal call may need fresh user approval unless the operator
+  opted into `--portal-persist` (a locally stored 0600 restore token is then
+  reused; KDE revocation/re-consent still prompts the user).
 - Active trace and recording handles: trace_start cannot collect later shell
   calls; recordings are stopped during cleanup, not continued in the background.
 
@@ -175,7 +178,7 @@ app_launch → observe/input/verify → sandbox_stop (or disconnect for cleanup)
 
 `--portal` explicitly permits a consent dialog on portal-only host backends.
 Nothing is captured/injected through the portal before approval. Denial is
-terminal for that session; do not bypass it. The timeout defaults to 150000 ms
+terminal for that session; do not bypass it. The timeout defaults to 120000 ms
 (range 1000–600000); it cancels unanswered requests and closes the dialog.
 One established session covers its granted capture/input/touch capabilities,
 not subsequent fresh `call` processes. Sandboxes never use the portal.

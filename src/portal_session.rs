@@ -8,9 +8,9 @@ use ashpd::desktop::{
     clipboard::{Clipboard, RequestClipboardOptions, SetSelectionOptions},
     remote_desktop::{DeviceType, RemoteDesktop, SelectDevicesOptions, StartOptions},
     screencast::{CursorMode, OpenPipeWireRemoteOptions, Screencast, SelectSourcesOptions, SourceType},
-    PersistMode, CreateSessionOptions, Session,
+    PersistMode, CreateSessionOptions, ResponseError, Session,
 };
-use std::{collections::HashMap, os::fd::IntoRawFd, sync::{atomic::{AtomicBool, AtomicU64, Ordering}, mpsc, Arc, Mutex}, time::{Duration, Instant}};
+use std::{collections::HashMap, os::fd::IntoRawFd, path::PathBuf, sync::{atomic::{AtomicBool, AtomicU64, Ordering}, mpsc, Arc, Mutex}, time::{Duration, Instant}};
 
 #[derive(Clone, Debug)]
 pub struct StreamInfo { pub node_id: u32, pub position: (i32, i32), pub size: (i32, i32) }
@@ -37,6 +37,22 @@ pub static PIPEWIRE_STREAMS_CREATED: AtomicU64 = AtomicU64::new(0);
 pub static FRAMES_RECEIVED: AtomicU64 = AtomicU64::new(0);
 pub static CAPTURE_REQUESTS: AtomicU64 = AtomicU64::new(0);
 pub static CAPTURE_CACHE_HITS: AtomicU64 = AtomicU64::new(0);
+pub static PORTAL_RESTORE_ATTEMPTS: AtomicU64 = AtomicU64::new(0);
+pub static PORTAL_RESTORE_TOKEN_RETURNED: AtomicU64 = AtomicU64::new(0);
+pub static PORTAL_TOKENS_SAVED: AtomicU64 = AtomicU64::new(0);
+pub static PORTAL_TOKENS_CLEARED: AtomicU64 = AtomicU64::new(0);
+pub static PORTAL_LAST_START_MS: AtomicU64 = AtomicU64::new(0);
+
+/// Non-secret persistence diagnostics. The restore-token value is never stored
+/// here or exposed in tool output/logs.
+#[derive(Clone, Debug, Default)]
+pub struct PersistenceInfo {
+    pub enabled: bool,
+    pub token_supplied: bool,
+    pub token_returned: bool,
+    pub token_updated: bool,
+    pub startup_ms: u64,
+}
 
 pub enum Notify {
     MotionAbsolute { stream: u32, x: f64, y: f64 },
@@ -67,6 +83,8 @@ pub struct PortalHandle {
     /// Why the portal clipboard is unusable on this session (None = enabled). Never fatal to capture/input.
     pub clipboard_unavailable: Option<String>,
     dead: Arc<Mutex<Option<String>>>,
+    pub persistence: PersistenceInfo,
+    done: Arc<AtomicBool>,
 }
 
 type VFormat = pipewire::spa::param::video::VideoFormat;
@@ -108,24 +126,92 @@ type Dead = Arc<Mutex<Option<String>>>;
 
 pub fn portal_enabled() -> bool { crate::config::get().portal }
 
+struct ReadyInfo {
+    streams: Vec<StreamInfo>,
+    devices: String,
+    clipboard_unavailable: Option<String>,
+    restore_token: Option<String>,
+}
+
+/// Clear-friendly, explicit classification of a portal consent failure.
+pub fn is_consent_denied(err: &str) -> bool {
+    let l = err.to_lowercase();
+    l.contains("consent not granted") || l.contains("cancelled") || l.contains("canceled")
+        || l.contains("denied") || l.contains("refused") || l.contains("declined")
+}
+
+fn consent_response_error(e: ashpd::Error) -> String {
+    match &e {
+        ashpd::Error::Response(ResponseError::Cancelled) =>
+            "portal consent not granted: the user cancelled or denied the desktop Remote Control consent dialog; no session was established and no fallback will be attempted. Retry and approve the dialog (for persistence keep the restore-session checkbox checked).".to_string(),
+        ashpd::Error::Response(ResponseError::Other) =>
+            "portal consent not granted: the user denied/dismissed the consent dialog or the portal could not complete it; no session was established and no fallback will be attempted. Retry and approve the desktop Remote Control dialog.".to_string(),
+        _ => format!("portal consent not granted: Start failed before approval ({e}); no session was established and no fallback will be attempted."),
+    }
+}
+
+fn mark_dead(dead: &Dead, token_path: &Option<PathBuf>, reason: String) {
+    let first = {
+        let mut d = dead.lock().unwrap_or_else(|e| e.into_inner());
+        if d.is_none() { *d = Some(reason.clone()); true } else { false }
+    };
+    if first {
+        if let Some(p) = token_path {
+            if let Ok(true) = crate::portal_token::clear_token(p) {
+                PORTAL_TOKENS_CLEARED.fetch_add(1, Ordering::Relaxed);
+                eprintln!("portal session ended ({reason}); cleared local restore token {} — the next connection will ask for user consent again", p.display());
+            }
+        }
+    }
+}
+
 impl PortalHandle {
     /// Establish the consented session. Blocks until the user answers the portal
-    /// dialog (this is the explicit-consent point) or it times out.
+    /// dialog (this is the explicit-consent point) or it times out. With opt-in
+    /// portal persistence a locally stored restore token is presented to the
+    /// portal (PersistMode::ExplicitlyRevoked); KDE may then restore the grant
+    /// without a new dialog. A revoked/invalid token simply results in a fresh
+    /// user consent dialog — this code never auto-approves.
     pub fn start(target: &TargetSpec) -> Result<Self, String> {
         if !portal_enabled() {
             return Err("portal path not enabled: start the server with --portal (or WAYLAND_MCP_PORTAL=1) to opt into an explicitly consented RemoteDesktop/ScreenCast session. Refusing to bypass portal consent via any other mechanism.".into());
         }
+        let cfg = crate::config::get();
+        let persist = cfg.portal_persist;
+        let token_path: Option<PathBuf> = if persist {
+            Some(crate::portal_token::token_path_configured(cfg.portal_token_file.as_deref()))
+        } else { None };
+        // Serialize restore-token consumption/read/update across concurrent MCP
+        // workers. The lock is held through the portal establishment (including
+        // a possible consent dialog) and token refresh.
+        let _token_lock = match &token_path {
+            Some(p) => Some(crate::portal_token::TokenLock::acquire(p, Duration::from_millis(cfg.portal_timeout_ms))?),
+            None => None,
+        };
+        let old_token = match &token_path {
+            Some(p) => crate::portal_token::read_token(p)?,
+            None => None,
+        };
+        let token_supplied = old_token.as_ref().map(|r| r.token.clone());
+        if persist {
+            PORTAL_RESTORE_ATTEMPTS.fetch_add(1, Ordering::Relaxed);
+        }
         let (tx, rx) = mpsc::channel::<Cmd>();
-        let (ready_tx, ready_rx) = mpsc::channel::<Result<(Vec<StreamInfo>, String, Option<String>), String>>();
+        let (ready_tx, ready_rx) = mpsc::channel::<Result<ReadyInfo, String>>();
         let session_bus = target.session_bus.clone();
         let cancel = Arc::new(tokio::sync::Notify::new());
         let cancel_actor = cancel.clone();
         let dead: Dead = Arc::new(Mutex::new(None));
         let dead_actor = dead.clone();
+        let done = Arc::new(AtomicBool::new(false));
+        let done_actor = done.clone();
+        let token_in = token_supplied.clone();
+        let token_path_actor = token_path.clone();
+        let started = Instant::now();
         std::thread::Builder::new().name(format!("portal-{}", target.id)).spawn(move || {
             let rt = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
                 Ok(rt) => rt,
-                Err(e) => { let _ = ready_tx.send(Err(format!("portal runtime: {e}"))); return; }
+                Err(e) => { let _ = ready_tx.send(Err(format!("portal runtime: {e}"))); done_actor.store(true, Ordering::SeqCst); return; }
             };
             // Stay inside the runtime context until the LocalSet is dropped: its
             // spawn_local tasks own zbus signal streams whose Drop needs a reactor,
@@ -134,24 +220,79 @@ impl PortalHandle {
             // LocalSet: the clipboard transfer/owner listeners are spawn_local tasks on this actor thread.
             let local = tokio::task::LocalSet::new();
             local.block_on(&rt, async move {
-                match establish(session_bus, rx, ready_tx, cancel_actor, dead_actor).await {
+                match establish(session_bus, rx, ready_tx, cancel_actor, dead_actor, persist, token_in, token_path_actor).await {
                     Ok(()) => {}
                     Err(e) => eprintln!("portal actor exited: {e}"),
                 }
             });
+            done_actor.store(true, Ordering::SeqCst);
         }).map_err(|e| format!("spawn portal actor: {e}"))?;
-        let timeout_ms = crate::config::get().portal_timeout_ms;
-        let (streams, devices, clipboard_unavailable) = match ready_rx.recv_timeout(Duration::from_millis(timeout_ms)) {
-            Ok(r) => r?,
+        let timeout_ms = cfg.portal_timeout_ms;
+        let ready = match ready_rx.recv_timeout(Duration::from_millis(timeout_ms)) {
+            Ok(r) => r,
             Err(mpsc::RecvTimeoutError::Timeout) => {
                 cancel.notify_one();
-                return Err(format!("portal session establishment timed out after {timeout_ms} ms (consent dialog unanswered?); cancelling: the session is being closed, which dismisses the dialog — if it is still visible, it is stale and any answer is discarded"));
+                PORTAL_LAST_START_MS.store(started.elapsed().as_millis() as u64, Ordering::Relaxed);
+                return Err(format!("portal consent was not granted: timed out after {timeout_ms} ms waiting for the user to approve the desktop Remote Control consent dialog (dialog unanswered). Cancelling the request and closing the dialog; no session was established and no fallback will be attempted. Answer the dialog with Approve and retry; for persistence keep the restore-session checkbox checked."));
             }
             Err(mpsc::RecvTimeoutError::Disconnected) => {
                 return Err("portal actor exited during setup before signalling readiness (session-bus connect/spawn or actor failure); see server stderr for the underlying error".into());
             }
         };
-        Ok(Self { tx, streams, devices, clipboard_unavailable, dead })
+        let startup_ms = started.elapsed().as_millis() as u64;
+        PORTAL_LAST_START_MS.store(startup_ms, Ordering::Relaxed);
+        let mut persistence = PersistenceInfo {
+            enabled: persist,
+            token_supplied: token_supplied.is_some(),
+            startup_ms,
+            ..Default::default()
+        };
+        match ready {
+            Ok(info) => {
+                persistence.token_returned = info.restore_token.is_some();
+                if persist {
+                    if let Some(p) = &token_path {
+                        match info.restore_token.as_deref() {
+                            Some(tok) => {
+                                if let Err(e) = crate::portal_token::save_token(p, tok) {
+                                    let _ = tx.send(Cmd::Shutdown);
+                                    return Err(format!("portal session established but storing the restore token in {} failed: {e}", p.display()));
+                                }
+                                PORTAL_TOKENS_SAVED.fetch_add(1, Ordering::Relaxed);
+                                PORTAL_RESTORE_TOKEN_RETURNED.fetch_add(1, Ordering::Relaxed);
+                                let changed = token_supplied.as_deref() != Some(tok);
+                                persistence.token_updated = true;
+                                if changed {
+                                    eprintln!("portal: saved new restore token to {} (0600, PersistMode::ExplicitlyRevoked)", p.display());
+                                } else {
+                                    eprintln!("portal: refreshed restore token in {} after session restore (0600)", p.display());
+                                }
+                            }
+                            None => {
+                                if token_supplied.is_some() {
+                                    let _ = crate::portal_token::clear_token(p);
+                                    PORTAL_TOKENS_CLEARED.fetch_add(1, Ordering::Relaxed);
+                                    eprintln!("portal: portal returned no restore token (restore session unchecked / consent not persisted); cleared {}", p.display());
+                                }
+                            }
+                        }
+                    }
+                }
+                Ok(Self { tx, streams: info.streams, devices: info.devices,
+                          clipboard_unavailable: info.clipboard_unavailable, dead, persistence, done })
+            }
+            Err(e) => {
+                if persist && token_supplied.is_some() && is_consent_denied(&e) {
+                    if let Some(p) = &token_path {
+                        if let Ok(true) = crate::portal_token::clear_token(p) {
+                            PORTAL_TOKENS_CLEARED.fetch_add(1, Ordering::Relaxed);
+                            eprintln!("portal: consent was denied while restoring a saved token; cleared {} so the next attempt asks for fresh consent", p.display());
+                        }
+                    }
+                }
+                Err(e)
+            }
+        }
     }
 
     fn call<T>(&self, cmd: impl FnOnce(mpsc::Sender<Result<T, String>>) -> Cmd) -> Result<T, String> {
@@ -178,7 +319,17 @@ impl PortalHandle {
         if let Some(why) = &self.clipboard_unavailable { return Err(format!("portal clipboard unavailable: {why}")); }
         self.call(|reply| Cmd::ClipboardWrite { text, reply })
     }
-    pub fn shutdown(&self) { let _ = self.tx.send(Cmd::Shutdown); }
+    /// Ask the actor to stop, close the portal session explicitly, stop the
+    /// PipeWire stream, and wait briefly for the cleanup to complete so an MCP
+    /// disconnect/`/mcps` does not leave the portal/PipeWire session to die on
+    /// process teardown.
+    pub fn shutdown(&self) {
+        let _ = self.tx.send(Cmd::Shutdown);
+        let deadline = Instant::now() + Duration::from_millis(2500);
+        while !self.done.load(Ordering::SeqCst) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
     /// Stream whose logical position/size exactly matches an output, if any.
     /// No silent fallback to another stream: a mismatch is an explicit error
     /// at the caller, which names the requested output and available streams.
@@ -187,7 +338,7 @@ impl PortalHandle {
     }
 }
 
-async fn establish(session_bus: Option<String>, rx: mpsc::Receiver<Cmd>, ready: mpsc::Sender<Result<(Vec<StreamInfo>, String, Option<String>), String>>, cancel: Arc<tokio::sync::Notify>, dead: Dead) -> Result<(), String> {
+async fn establish(session_bus: Option<String>, rx: mpsc::Receiver<Cmd>, ready: mpsc::Sender<Result<ReadyInfo, String>>, cancel: Arc<tokio::sync::Notify>, dead: Dead, persist: bool, restore_token_in: Option<String>, token_path: Option<PathBuf>) -> Result<(), String> {
     let conn_res: Result<zbus::Connection, String> = match &session_bus {
         Some(addr) => match addr.parse::<zbus::address::Address>() {
             Ok(address) => match zbus::connection::Builder::address(address) {
@@ -231,8 +382,20 @@ async fn establish(session_bus: Option<String>, rx: mpsc::Receiver<Cmd>, ready: 
             Ok(c) => c.request(&session, RequestClipboardOptions::default()).await.err().map(|e| format!("RequestClipboard: {e}")),
             Err(e) => Some(format!("Clipboard portal: {e}")),
         };
-        remote.select_devices(&session, SelectDevicesOptions::default()
-            .set_devices(DeviceType::Keyboard | DeviceType::Pointer | DeviceType::Touchscreen))
+        // xdg-desktop-portal explicitly rejects persist_mode/restore_token on
+        // ScreenCast.SelectSources when the session is a RemoteDesktop session;
+        // only RemoteDesktop.SelectDevices carries persistence (xdp 1.21.1,
+        // xdg-desktop-portal-kde MR !223). Desktop/pointer/Keyboard/Touchscreen
+        // bitmask must stay identical for KDE restore_data matching.
+        let mut devices_opts = SelectDevicesOptions::default()
+            .set_devices(DeviceType::Keyboard | DeviceType::Pointer | DeviceType::Touchscreen);
+        if persist {
+            devices_opts = devices_opts.set_persist_mode(PersistMode::ExplicitlyRevoked);
+            if let Some(tok) = restore_token_in.as_deref() {
+                devices_opts = devices_opts.set_restore_token(Some(tok));
+            }
+        }
+        remote.select_devices(&session, devices_opts)
             .await.map_err(|e| format!("portal SelectDevices: {e}"))?
             .response().map_err(|e| format!("portal SelectDevices response: {e}"))?;
         cast.select_sources(&session, SelectSourcesOptions::default()
@@ -242,11 +405,13 @@ async fn establish(session_bus: Option<String>, rx: mpsc::Receiver<Cmd>, ready: 
             .set_persist_mode(PersistMode::DoNot))
             .await.map_err(|e| format!("portal SelectSources: {e}"))?
             .response().map_err(|e| format!("portal SelectSources response: {e}"))?;
-        // This presents the consent dialog; cancellation/refusal is terminal.
+        // This presents the consent dialog (unless KDE restores a persisted
+        // grant). Cancellation/refusal is terminal and mapped to an explicit
+        // no-consent error; this code never auto-approves the dialog.
         let started = remote.start(&session, None, StartOptions::default()).await
-            .map_err(|e| format!("portal Start: {e}"))?
+            .map_err(|e| format!("portal Start failed: {e}"))?
             .response()
-            .map_err(|e| format!("portal session refused or cancelled by the user ({e}); this is terminal — no fallback will be attempted"))?;
+            .map_err(consent_response_error)?;
         let streams: Vec<StreamInfo> = started.streams().iter().map(|s| StreamInfo {
             node_id: s.pipe_wire_node_id(),
             position: s.position().unwrap_or((0, 0)),
@@ -258,15 +423,16 @@ async fn establish(session_bus: Option<String>, rx: mpsc::Receiver<Cmd>, ready: 
             clip_err = Some("the portal did not enable clipboard access for this session (Start response clipboard_enabled=false)".into());
         }
         let devices = format!("{:?}", started.devices());
+        let restore_token = started.restore_token().map(str::to_owned);
         let fd = cast.open_pipe_wire_remote(&session, OpenPipeWireRemoteOptions::default()).await
             .map_err(|e| format!("portal OpenPipeWireRemote: {e}"))?;
-        Ok::<(Vec<StreamInfo>, String, std::os::fd::OwnedFd, Option<String>), String>((streams, devices, fd, clip_err))
+        Ok::<(Vec<StreamInfo>, String, std::os::fd::OwnedFd, Option<String>, Option<String>), String>((streams, devices, fd, clip_err, restore_token))
     };
     let outcome = tokio::select! {
         r = rest => Some(r),
         _ = &mut cancelled => None,
     };
-    let (streams, devices, pw_fd, clip_err) = match outcome {
+    let (streams, devices, pw_fd, clip_err, restore_token) = match outcome {
         Some(Ok(v)) => v,
         Some(Err(e)) => {
             let _ = session.close().await;
@@ -315,14 +481,14 @@ async fn establish(session_bus: Option<String>, rx: mpsc::Receiver<Cmd>, ready: 
         spawn_clipboard_listeners(conn.clone(), served.clone(), owner_mimes.clone());
     }
     let clip = if clip_err.is_none() { clipboard_proxy.ok() } else { None };
-    let _ = ready.send(Ok((streams.clone(), devices, clip_err)));
+    let _ = ready.send(Ok(ReadyInfo { streams: streams.clone(), devices, clipboard_unavailable: clip_err, restore_token }));
     // Command loop (async notify calls; capture served from the frame map).
     loop {
         if let Some(cs) = closed_stream.as_mut() {
             use futures_util::Stream as _;
             let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
             if matches!(cs.as_mut().poll_next(&mut cx), std::task::Poll::Ready(Some(_))) {
-                *dead.lock().unwrap() = Some("portal session closed by the portal (screen sharing revoked or ended)".to_string());
+                mark_dead(&dead, &token_path, "portal session closed by the portal (screen sharing revoked or ended)".to_string());
             }
         }
         // Poll instead of blocking recv so spawn_local clipboard listeners keep running between commands.
@@ -334,12 +500,12 @@ async fn establish(session_bus: Option<String>, rx: mpsc::Receiver<Cmd>, ready: 
         match cmd {
             Cmd::ClipboardRead { reply } => {
                 let r = match &clip { Some(c) => clipboard_read(c, &session, &served, &owner_mimes).await, None => Err("portal clipboard unavailable".to_string()) };
-                let r = r.map_err(|e| if session_gone(&e) { *dead.lock().unwrap() = Some(e.clone()); format!("portal session ended: {e}") } else { e });
+                let r = r.map_err(|e| if session_gone(&e) { mark_dead(&dead, &token_path, e.clone()); format!("portal session ended: {e}") } else { e });
                 let _ = reply.send(r);
             }
             Cmd::ClipboardWrite { text, reply } => {
                 let r = match &clip { Some(c) => clipboard_write(c, &session, &served, &owner_mimes, text).await, None => Err("portal clipboard unavailable".to_string()) };
-                let r = r.map_err(|e| if session_gone(&e) { *dead.lock().unwrap() = Some(e.clone()); format!("portal session ended: {e}") } else { e });
+                let r = r.map_err(|e| if session_gone(&e) { mark_dead(&dead, &token_path, e.clone()); format!("portal session ended: {e}") } else { e });
                 let _ = reply.send(r);
             }
             Cmd::Shutdown => break,
@@ -409,7 +575,7 @@ async fn establish(session_bus: Option<String>, rx: mpsc::Receiver<Cmd>, ready: 
                         // Closed signal while the stream keeps flowing; a notify
                         // rejected as an invalid/unknown session is authoritative.
                         Err(e) if session_gone(&e) => {
-                            *dead.lock().unwrap() = Some(e.clone());
+                            mark_dead(&dead, &token_path, e.clone());
                             Err(format!("portal session ended: {e}"))
                         }
                         other => other,
@@ -421,6 +587,12 @@ async fn establish(session_bus: Option<String>, rx: mpsc::Receiver<Cmd>, ready: 
     }
     stop.store(true, Ordering::Relaxed);
     let _ = pw_handle.join();
+    // Explicitly close the portal session on graceful MCP shutdown / stdin EOF
+    // so xdg-desktop-portal tears down the RemoteDesktop/ScreenCast session and
+    // its PipeWire node immediately instead of waiting for process teardown.
+    if let Err(e) = tokio::time::timeout(Duration::from_secs(2), session.close()).await {
+        eprintln!("portal session close timed out: {e}");
+    }
     Ok(())
 }
 
@@ -664,6 +836,18 @@ fn convert_frame(raw: &[u8], stride: usize, w: u32, h: u32, format: pipewire::sp
 mod tests {
     use super::*;
     use pipewire::spa::param::video::VideoFormat as F;
+    #[test] fn consent_error_classification_and_messages() {
+        assert!(is_consent_denied("portal consent not granted: the user cancelled or denied"));
+        let msg = consent_response_error(ashpd::Error::Response(ResponseError::Cancelled));
+        assert!(msg.contains("consent not granted"));
+        assert!(msg.contains("no session was established"));
+        assert!(msg.contains("no fallback"));
+        let msg2 = consent_response_error(ashpd::Error::Response(ResponseError::Other));
+        assert!(msg2.contains("consent not granted"));
+        assert!(is_consent_denied(&msg2));
+        assert!(!is_consent_denied("portal session ended: PipeWire stream error"));
+    }
+
     #[test] fn short_frame_rejected_not_panicking() {
         assert!(convert_frame(&[0u8; 8], 8, 2, 2, F::BGRA).is_err());
         assert!(convert_frame(&[0u8; 0], 0, 2, 2, F::BGRA).is_err());

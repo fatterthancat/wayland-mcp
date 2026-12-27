@@ -7,6 +7,7 @@
 !/.vmtest/battery2.py
 !/.vmtest/fixture_suite.py
 !/.vmtest/fixture_clipboard.py
+!/.vmtest/portal_persistence.py
 
 # Local agent tooling and scratch files
 .agents/

@@ -106,7 +106,7 @@ For clients that use an `mcpServers` JSON file:
   "mcpServers": {
     "wayland-mcp": {
       "command": "/path/to/wayland-mcp/target/release/wayland-mcp",
-      "args": ["--portal"]
+      "args": ["--portal", "--portal-persist", "--portal-timeout-ms", "120000"]
     }
   }
 }
@@ -135,7 +135,9 @@ Options:
 | Flag | Effect |
 |---|---|
 | `--portal` | Allows the screen-sharing portal (needed for GNOME and KDE). Off by default, and never used for sandboxes. |
-| `--portal-timeout-ms <MS>` | How long to wait for you to answer the consent dialog, 1000 to 600000. Default 150000. If time runs out, the request is cancelled and the dialog closes. |
+| `--portal-timeout-ms <MS>` | How long to wait for you to answer the consent dialog, 1000 to 600000. Default 120000. If time runs out, the request is cancelled and the dialog closes. |
+| `--portal-persist` | Opt in to saving the KDE portal permission using `PersistMode::ExplicitlyRevoked` + a local `restore_token`. Off by default; the first consent is always shown to the user (no auto-approver). `WAYLAND_MCP_PORTAL_PERSIST=1`. |
+| `--portal-token-file <PATH>` | Override the restore-token file (default `$XDG_STATE_HOME/wayland-mcp/portal-restore-token`, fallback `$HOME/.local/state/...`). Always stored with mode 0600 and refused if symlink/unsafe permissions/malformed. |
 | `--touch-uinput <MAPPING>` | Maps a touchscreen device for touch input, as `/dev/input/eventN:WIDTHxHEIGHT@OUTPUT`. |
 | `--ocr-dir <DIR>` | Where the OCR models live. Defaults to `$XDG_CACHE_HOME/ocrs`. |
 | `--no-indicator` | Turns off the on-screen overlay that shows what the agent is doing. |

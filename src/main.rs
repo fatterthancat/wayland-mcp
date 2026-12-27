@@ -23,6 +23,8 @@ mod portal;
 #[cfg(target_os = "linux")]
 mod portal_session;
 #[cfg(target_os = "linux")]
+mod portal_token;
+#[cfg(target_os = "linux")]
 mod state;
 #[cfg(target_os = "linux")]
 mod wayland;
@@ -71,9 +73,18 @@ struct Cli {
     portal: bool,
     /// How long to wait for the portal consent dialog before cancelling the
     /// request and closing the dialog.
-    #[arg(long, global = true, env = "WAYLAND_MCP_PORTAL_TIMEOUT_MS", default_value_t = 150_000, value_name = "MS",
+    #[arg(long, global = true, env = "WAYLAND_MCP_PORTAL_TIMEOUT_MS", default_value_t = 120_000, value_name = "MS",
           value_parser = clap::value_parser!(u64).range(1_000..=600_000))]
     portal_timeout_ms: u64,
+    /// Opt in to persistent KDE portal consent (RemoteDesktop PersistMode::ExplicitlyRevoked +
+    /// restore token). The first consent is always shown to the user; the token is stored 0600
+    /// in the local state directory and reused on later MCP reconnects. Never auto-approves.
+    #[arg(long, global = true, env = "WAYLAND_MCP_PORTAL_PERSIST", value_parser = clap::builder::BoolishValueParser::new())]
+    portal_persist: bool,
+    /// Override the local portal restore-token file (default:
+    /// $XDG_STATE_HOME/wayland-mcp/portal-restore-token). The file is always 0600.
+    #[arg(long, global = true, env = "WAYLAND_MCP_PORTAL_TOKEN_FILE", value_name = "PATH")]
+    portal_token_file: Option<std::path::PathBuf>,
     /// Touchscreen device for touch input when the portal grants none:
     /// /dev/input/eventN:WIDTHxHEIGHT@OUTPUT.
     #[arg(long, global = true, env = "WAYLAND_MCP_TOUCH_UINPUT", value_name = "MAPPING", value_parser = parse_touch_mapping)]
@@ -397,9 +408,18 @@ async fn main() -> anyhow::Result<()> {
         },
         _ => None,
     };
+    if cli.portal_persist && !cli.portal {
+        eprintln!("error: --portal-persist requires --portal");
+        std::process::exit(2);
+    }
+    if cli.portal_persist && cli.portal_timeout_ms < 120_000 {
+        eprintln!("wayland-mcp: warning: portal consent timeout is {} ms; OpenCode execution timeout should be at least 60000 ms longer (180000 ms recommended)", cli.portal_timeout_ms);
+    }
     config::init(config::Config {
         portal: cli.portal,
         portal_timeout_ms: cli.portal_timeout_ms,
+        portal_persist: cli.portal_persist,
+        portal_token_file: cli.portal_token_file,
         touch_uinput: cli.touch_uinput,
         ocr_dir: cli.ocr_dir,
         indicator: !cli.no_indicator,
@@ -512,5 +532,12 @@ mod cli_tests {
         std::env::remove_var("WAYLAND_MCP_PORTAL");
         assert!(!Cli::try_parse_from(["wayland-mcp"]).unwrap().portal);
         assert!(Cli::try_parse_from(["wayland-mcp", "--no-indicator"]).unwrap().no_indicator);
+        let defaults = Cli::try_parse_from(["wayland-mcp", "--portal"]).unwrap();
+        assert_eq!(defaults.portal_timeout_ms, 120_000);
+        assert!(!defaults.portal_persist);
+        assert!(Cli::try_parse_from(["wayland-mcp", "--portal", "--portal-persist"]).unwrap().portal_persist);
+        std::env::set_var("WAYLAND_MCP_PORTAL_PERSIST", "1");
+        assert!(Cli::try_parse_from(["wayland-mcp", "--portal"]).unwrap().portal_persist);
+        std::env::remove_var("WAYLAND_MCP_PORTAL_PERSIST");
     }
 }
